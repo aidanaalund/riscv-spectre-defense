@@ -9,8 +9,8 @@ Three suites:
          accuracy is 0/N while the baseline recovers the secret.
 
   spec   Performance. SPEC CPU2017 under every defense on every core model,
-         capped at --max-insts committed instructions. Reports IPC relative
-         to the undefended baseline.
+         restored from the checkpoints made by scripts/spec.py. Reports IPC
+         relative to the undefended baseline.
 
   sweep  Speculation-window probe: the baseline PoC with N nops between the
          bounds check and the gadget load (benchmarks/bin/pad/).
@@ -28,14 +28,17 @@ import concurrent.futures as cf
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
+
+import spec_results
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GEM5 = os.environ.get("GEM5", os.path.join(ROOT, "gem5", "build", "RISCV", "gem5.opt"))
 CONFIG = os.path.join(ROOT, "configs", "riscv", "o3_cpu.py")
 BIN = os.path.join(ROOT, "benchmarks", "bin")
-SPEC_BIN = os.path.join(BIN, "spec")
+WORK_SPEC = os.path.join(ROOT, "work", "spec")
 RESULTS = os.path.join(ROOT, "results")
 
 # ---------------------------------------------------------------- defenses --
@@ -72,20 +75,29 @@ POCS = [
 ]
 
 
-def spec_workloads():
-    """Built SPEC benchmarks, as (name, binary path, argv, run dir)."""
+def spec_regions(size):
     out = []
-    if not os.path.isdir(SPEC_BIN):
+    root = os.path.join(WORK_SPEC, size)
+    if not os.path.isdir(root):
         return out
-    for f in sorted(os.listdir(SPEC_BIN)):
-        path = os.path.join(SPEC_BIN, f)
-        runfile = path + ".run"
-        if not os.path.isfile(runfile) or not os.access(path, os.X_OK):
+    for bench in sorted(os.listdir(root)):
+        rpath = os.path.join(root, bench, "regions.json")
+        ipath = os.path.join(root, bench, "invocations.json")
+        if not (os.path.exists(rpath) and os.path.exists(ipath)):
             continue
-        with open(runfile) as fh:
-            argv = [ln.strip() for ln in fh if ln.strip()]
-        rundir = os.path.join(ROOT, "benchmarks", "spec2017", f, "run")
-        out.append((f, path, argv, rundir))
+        with open(rpath) as f:
+            regions = json.load(f)
+        with open(ipath) as f:
+            inv = json.load(f)
+        args_by_k = {i["k"]: i["args"] for i in inv["invocations"]}
+        for r in regions["regions"]:
+            out.append(dict(bench=bench, size=size, region=r["id"], k=r["k"],
+                            weight=r["weight"], start=r["start"],
+                            binary=os.path.join(ROOT, inv["binary"]),
+                            argv=args_by_k[r["k"]], cwd=os.path.join(ROOT, inv["run"]),
+                            mem=inv.get("mem"), restore=os.path.join(ROOT, r["ckpt"]),
+                            warmup=r.get("warmup", regions["warmup"]),
+                            measure=regions["measure"]))
     return out
 
 
@@ -100,33 +112,53 @@ def sweep_runs():
 
 # ----------------------------------------------------------------- running --
 def run_gem5(outdir, core, defense, binary, argv=(), num_cpus=1, cwd=None,
-             max_insts=0, timeout=None):
+             max_insts=0, timeout=None, restore=None, warmup=0, measure=0, mem=None,
+             prefetch=None):
     os.makedirs(outdir, exist_ok=True)
     cmd = [GEM5, "-d", outdir, CONFIG, "--core", core, "--cmd", binary]
     cmd += DEFENSES[defense][0]
+    if prefetch:
+        cmd += ["--prefetch", prefetch]
     if num_cpus > 1:
         cmd += ["--num-cpus", str(num_cpus)]
     if argv:
-        cmd += ["--options", " ".join(argv)]
+        cmd += ["--options", shlex.join(argv)]
     if cwd:
         cmd += ["--cwd", cwd]
-    if max_insts:
+    if mem:
+        cmd += ["--mem-size", mem]
+    if restore:
+        cmd += ["--restore", restore, "--warmup", str(warmup), "--measure", str(measure)]
+    elif max_insts:
         cmd += ["--max-insts", str(max_insts)]
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT,
                            timeout=timeout)
         stdout = p.stdout + p.stderr
     except subprocess.TimeoutExpired as e:
-        stdout = (e.stdout or "") + (e.stderr or "") + "\nTIMEOUT\n"
+        stdout = "".join(x.decode(errors="replace") if isinstance(x, bytes) else (x or "")
+                         for x in (e.stdout, e.stderr)) + "\nTIMEOUT\n"
     with open(os.path.join(outdir, "sim.out"), "w") as f:
         f.write(stdout)
     return stdout, parse_stats(os.path.join(outdir, "stats.txt"))
 
 
+STAT_KEYS = {
+    "simTicks": "simTicks",
+    "numCycles": "numCycles",
+    "insts": "commitStats0.numInsts",
+    "ipc": "ipc",
+    "cpi": "cpi",
+    "l1d_misses": "dcache.overallMisses::total",
+    "l1d_accesses": "dcache.overallAccesses::total",
+    "l1dMissRate": "dcache.overallMissRate::total",
+    "br_mispred": "commit.branchMispredicts",
+}
+
+
 def parse_stats(path):
-    """Pull the headline counters plus every spt.* counter."""
-    want = {"simTicks": None, "numCycles": None, "committedInsts": None,
-            "ipc": None, "l1dMissRate": None, "spt": {}}
+    want = {k: None for k in STAT_KEYS}
+    want.update({"l2_misses": None, "spt": {}})
     if not os.path.exists(path):
         return want
     with open(path) as f:
@@ -134,24 +166,26 @@ def parse_stats(path):
             m = re.match(r"(\S+)\s+([\d.eE+-]+)", line)
             if not m:
                 continue
-            k, v = m.group(1), m.group(2)
+            k = m.group(1)
             try:
-                val = float(v)
+                val = float(m.group(2))
             except ValueError:
                 continue
-            if k.endswith("simTicks"):
+            if k == "simTicks":
                 want["simTicks"] = val
-            elif k.endswith("numCycles") and want["numCycles"] is None:
-                want["numCycles"] = val
-            elif k.endswith("committedInsts") and want["committedInsts"] is None:
-                want["committedInsts"] = val
-            elif k.endswith(".ipc") and want["ipc"] is None:
-                want["ipc"] = val
-            elif "dcache" in k and k.endswith("overallMissRate::total"):
-                if want["l1dMissRate"] is None:
-                    want["l1dMissRate"] = val
-            elif ".spt." in k:
-                want["spt"][k.split(".spt.")[-1]] = val
+                continue
+            if k == "system.l2cache.overallMisses::total":
+                want["l2_misses"] = val
+                continue
+            cm = re.match(r"system\.cpu0?\.(.*)", k)
+            if not cm:
+                continue
+            tail = cm.group(1)
+            for name, stat in STAT_KEYS.items():
+                if tail == stat and want[name] is None:
+                    want[name] = val
+            if tail.startswith("spt."):
+                want["spt"][tail[4:]] = val
     return want
 
 
@@ -196,15 +230,14 @@ def build_jobs(args):
                                      num_cpus=ncpu, cwd=None, is_poc=is_poc,
                                      max_insts=0, timeout=args.timeout))
         elif args.suite == "spec":
-            for name, path, argv, rundir in spec_workloads():
+            for reg in spec_regions(args.size):
                 for d in args.defenses or MAIN_DEFENSES:
-                    if DEFENSES[d][1]:      # needs a recompiled binary
+                    if DEFENSES[d][1]:
                         continue
                     jobs.append(dict(kind="spec", core=core, defense=d,
-                                     name=name, binary=path, argv=argv,
-                                     num_cpus=1, cwd=rundir, is_poc=False,
-                                     max_insts=args.max_insts,
-                                     timeout=args.timeout))
+                                     name=f"{reg['bench']}.r{reg['region']}",
+                                     num_cpus=1, is_poc=False, max_insts=0,
+                                     timeout=args.timeout, **reg))
         elif args.suite == "sweep":
             for name, path, pad in sweep_runs():
                 jobs.append(dict(kind="sweep", core=core, defense="baseline",
@@ -213,19 +246,37 @@ def build_jobs(args):
                                  max_insts=0, timeout=args.timeout))
     if args.only:
         jobs = [j for j in jobs if any(o in j["name"] for o in args.only)]
+    for j in jobs:
+        j["prefetch"] = args.prefetch
     return jobs
 
 
+def core_label(core, prefetch):
+    return f"{core}+{prefetch}" if prefetch else core
+
+
 def work(job):
-    outdir = os.path.join(RESULTS, job["core"], job["defense"], job["name"])
+    label = core_label(job["core"], job.get("prefetch"))
+    if job["kind"] == "spec":
+        outdir = os.path.join(RESULTS, label, job["defense"], f"spec-{job['size']}",
+                              job["bench"], f"r{job['region']}")
+    else:
+        outdir = os.path.join(RESULTS, label, job["defense"], job["name"])
     stdout, stats = run_gem5(outdir, job["core"], job["defense"], job["binary"],
                              job["argv"], job["num_cpus"], job["cwd"],
-                             job["max_insts"], job["timeout"])
-    rec = {"suite": job["kind"], "core": job["core"], "defense": job["defense"],
+                             job["max_insts"], job["timeout"], job.get("restore"),
+                             job.get("warmup", 0), job.get("measure", 0), job.get("mem"),
+                             job.get("prefetch"))
+    rec = {"suite": job["kind"], "core": label, "model": job["core"],
+           "prefetch": job.get("prefetch") or "default", "defense": job["defense"],
            "workload": job["name"], "binary": os.path.basename(job["binary"]),
            "num_cpus": job["num_cpus"], "stats": stats}
     if "pad" in job:
         rec["pad"] = job["pad"]
+    if job["kind"] == "spec":
+        rec.update({k: job[k] for k in ("bench", "size", "region", "k", "weight", "start",
+                                        "warmup", "measure")})
+        rec["region_ok"] = "REGION complete" in stdout
     m = re.search(r"Exited @ tick \d+: (.*)", stdout)
     rec["exit"] = m.group(1).strip() if m else "CRASH/NO-EXIT"
 
@@ -236,13 +287,14 @@ def work(job):
                else "NO ACCURACY LINE")
     elif job["kind"] == "spec":
         s = rec["stats"]
-        msg = (f"ipc={s['ipc']:.3f} cycles={s['numCycles']:.0f}"
-               if s["ipc"] else "NO STATS")
+        msg = f"ipc={s['ipc']:.3f}" if s["ipc"] else "NO STATS"
+        if not rec["region_ok"]:
+            msg += "  !! region incomplete"
     else:
         rec["self_test"] = ("CHANNEL OK" in stdout)
         msg = f"channel {'OK' if rec['self_test'] else 'FAIL'}"
 
-    print(f"[{job['core']:5s}] {job['defense']:9s} {job['name']:22s} -> "
+    print(f"[{label:5s}] {job['defense']:9s} {job['name']:22s} -> "
           f"{msg}  [{rec['exit']}]", flush=True)
     return rec
 
@@ -284,10 +336,14 @@ def main():
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2))
     ap.add_argument("--only", nargs="+", default=None,
                     help="substring filter on workload names")
-    ap.add_argument("--max-insts", type=int, default=200_000_000,
-                    help="committed-instruction cap for the spec suite")
+    ap.add_argument("--size", default="test", choices=["test", "train", "refrate"],
+                    help="SPEC input size whose checkpoints to run")
     ap.add_argument("--timeout", type=int, default=None,
                     help="per-run wall-clock limit in seconds")
+    ap.add_argument("--prefetch", default=None,
+                    choices=["none", "nextline", "stride", "stride-bop"],
+                    help="hardware prefetcher preset; results are stored under the core "
+                         "label <core>+<preset> (default: the core's own setting)")
     ap.add_argument("--dry-summary", action="store_true",
                     help="print results but do not update results.json")
     args = ap.parse_args()
@@ -296,8 +352,8 @@ def main():
         sys.exit(f"gem5 not found at {GEM5}; set $GEM5 or run `make gem5`")
     jobs = build_jobs(args)
     if not jobs:
-        sys.exit(f"no runs for suite '{args.suite}'. "
-                 f"Did you run `make benchmarks`?")
+        hint = ("make spec-checkpoints" if args.suite == "spec" else "make benchmarks")
+        sys.exit(f"no runs for suite '{args.suite}'. Did you run `{hint}`?")
     print(f"{len(jobs)} runs, {args.jobs} at a time\n")
 
     with cf.ThreadPoolExecutor(max_workers=args.jobs) as ex:
@@ -305,6 +361,8 @@ def main():
 
     summarize(new)
     if args.dry_summary:
+        if args.suite == "spec":
+            print(spec_results.table(spec_results.aggregate(new), list(DEFENSES)))
         return
 
     path = os.path.join(RESULTS, "results.json")
@@ -312,9 +370,12 @@ def main():
     if os.path.exists(path):
         with open(path) as f:
             results["runs"] = json.load(f).get("runs", [])
-    key = lambda r: (r["core"], r["defense"], r["workload"])
+    key = lambda r: (r["core"], r["defense"], r["workload"], r.get("size"))
     fresh = {key(r) for r in new}
     results["runs"] = [r for r in results["runs"] if key(r) not in fresh] + new
+    if args.suite == "spec":
+        agg = spec_results.aggregate(results["runs"], args.size)
+        print(spec_results.table(agg, list(DEFENSES)))
 
     os.makedirs(RESULTS, exist_ok=True)
     with open(path, "w") as f:

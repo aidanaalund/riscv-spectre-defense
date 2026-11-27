@@ -3,6 +3,7 @@
 #   make help              list targets
 #   make gem5              build gem5 (incremental)
 #   make benchmarks        cross-compile PoCs + SPEC CPU2017 (if present)
+#   make spec-checkpoints  SPEC: setup -> count/BBV -> SimPoints -> checkpoints
 #   make poc               security check: all defenses vs. the Spectre PoCs
 #   make perf              performance: all defenses x both cores on SPEC
 #   make plot              figures from results/results.json
@@ -11,6 +12,8 @@
 #   JOBS=4                 parallelism (scons -j and parallel gem5 runs)
 #   CORES="boom p870"      which core models to sweep
 #   DOCKER=0               run commands directly instead of in the container
+#   PREFETCH=stride        perf with a prefetcher preset (none, nextline, stride,
+#                          stride-bop); results go under <core>+<preset>
 
 SHELL := /bin/bash
 REPO  := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
@@ -19,6 +22,13 @@ REPO  := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 # builds and parallel O3 runs will OOM the VM.
 JOBS  ?= 6
 CORES ?= boom p870
+SIZE  ?= test
+METHOD  ?= simpoint
+MAXK    ?= 15
+REGIONS ?= 4
+WARMUP  ?= 20000000
+MEASURE ?= 100000000
+PREFETCH ?=
 
 DOCKER_IMAGE ?= riscv-spectre-dev
 # Auto-detect: inside the container the repo is bind-mounted at /work/repo.
@@ -62,9 +72,43 @@ gem5-clean: ## Delete the gem5 build tree
 	rm -rf $(REPO)/gem5/build
 
 .PHONY: benchmarks
-benchmarks: ## Cross-compile the PoCs and any SPEC CPU2017 sources present
-	$(RUN) 'benchmarks/build_benchmarks.sh'
-	$(RUN) 'benchmarks/build_spec2017.sh'
+benchmarks: poc-bins spec-build ## Cross-compile the PoCs and SPEC CPU2017
+
+.PHONY: spec-build
+spec-build: ## Cross-compile SPEC CPU2017 from each benchmark's Spec/object.pm
+	$(RUN) 'python3 scripts/spec.py build --jobs $(JOBS)'
+
+.PHONY: spec-setup
+spec-setup: ## Create SPEC run dirs and invocations for SIZE (test, train, refrate)
+	$(RUN) 'python3 scripts/spec.py setup --size $(SIZE)'
+
+.PHONY: spec-count
+spec-count: spec-setup ## Atomic run to completion: instruction counts + SimPoint BBVs
+	$(RUN) 'python3 scripts/spec.py count --size $(SIZE) --jobs $(JOBS)'
+
+SIMPOINT_SRC := $(wildcard $(REPO)/simpoint/analysiscode/*.cpp $(REPO)/simpoint/analysiscode/*.h)
+
+$(REPO)/work/simpoint/simpoint: $(SIMPOINT_SRC)
+	$(RUN) 'mkdir -p work/simpoint && g++ -std=gnu++98 -O3 \
+	        -include climits -include cstring -include cstdlib -include iostream \
+	        -o work/simpoint/simpoint simpoint/analysiscode/*.cpp'
+
+.PHONY: simpoint
+simpoint: $(REPO)/work/simpoint/simpoint ## Build SimPoint 3.2 from simpoint/
+
+.PHONY: spec-simpoints
+spec-simpoints: simpoint ## Cluster BBVs into at most MAXK SimPoints per benchmark
+	$(RUN) 'python3 scripts/spec.py simpoint --size $(SIZE) --measure $(MEASURE) --max-k $(MAXK)'
+
+.PHONY: spec-checkpoints
+spec-checkpoints: simpoint ## Checkpoint each region (METHOD simpoint or systematic)
+	$(RUN) 'python3 scripts/spec.py checkpoint --size $(SIZE) --jobs $(JOBS) \
+	        --method $(METHOD) --max-k $(MAXK) --regions $(REGIONS) \
+	        --warmup $(WARMUP) --measure $(MEASURE)'
+
+.PHONY: spec-status
+spec-status: ## Count/checkpoint state of every SPEC invocation
+	$(RUN) 'python3 scripts/spec.py status --size $(SIZE)'
 
 .PHONY: poc-bins
 poc-bins: ## Cross-compile only the Spectre PoCs (fast)
@@ -80,10 +124,9 @@ poc: ## Security matrix: every defense vs. the Spectre PoCs
 
 # Performance: SPEC CPU2017 under every defense, both cores.
 .PHONY: perf
-perf: ## Performance matrix: every defense x core on SPEC CPU2017
-	$(RUN) 'python3 scripts/run_experiment.py --suite spec \
-	        --cores $(CORES) --jobs $(JOBS) --max-insts $(MAX_INSTS)'
-MAX_INSTS ?= 200000000
+perf: ## Performance matrix: every defense x core on the SPEC checkpoints
+	$(RUN) 'python3 scripts/run_experiment.py --suite spec --size $(SIZE) \
+	        --cores $(CORES) --jobs $(JOBS) $(if $(PREFETCH),--prefetch $(PREFETCH))'
 
 .PHONY: sweep
 sweep: ## Speculation-window sweep (pad N nops; baseline only)
@@ -116,5 +159,9 @@ docker-shell: ## Interactive shell in the container (repo at /work/repo)
 
 # --------------------------------------------------------------- clean ----
 .PHONY: clean
-clean: ## Remove built benchmarks and simulation output
+clean: ## Remove built benchmarks and simulation output (keeps checkpoints)
 	rm -rf $(REPO)/benchmarks/bin $(REPO)/m5out
+
+.PHONY: spec-clean
+spec-clean: ## Delete SPEC run dirs, counts and checkpoints (work/spec)
+	rm -rf $(REPO)/work/spec

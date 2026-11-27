@@ -17,7 +17,7 @@ FROM ghcr.io/gem5/ubuntu-24.04_all-dependencies:latest
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        gcc-riscv64-linux-gnu libc6-dev-riscv64-cross \
+        gcc-riscv64-linux-gnu g++-riscv64-linux-gnu libc6-dev-riscv64-cross \
         python3-matplotlib python3-numpy \
         file less vim \
     && rm -rf /var/lib/apt/lists/*

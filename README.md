@@ -8,26 +8,27 @@ This repository contains source code for our course project for **ECE 382N-Sec: 
 
 ## How to use
 
-Everything runs inside the project's Docker image (the host GCC miscompiles
-gem5's O3 model — see `docker/README.md`). `make help` lists every target.
+Everything runs inside the project's Docker image (required, see `docker/README.md`). 
+`make help` lists every target.
 
 ```sh
 make docker-build     # once: build the toolchain image
 make gem5             # build gem5 into gem5/build (incremental)
-make benchmarks       # cross-compile the PoCs (+ SPEC CPU2017, if present)
+make benchmarks       # cross-compile the PoCs and SPEC CPU2017
 
 make poc              # security:    every defense vs. the Spectre PoCs
+make spec-count spec-checkpoints   # SPEC checkpoints (once)
 make perf             # performance: every defense x core on SPEC CPU2017
 make plot             # figures + tables into results/
 ```
 
-Useful overrides: `JOBS=4`, `CORES="boom p870"`, `MAX_INSTS=200000000`,
-`DOCKER=0` (run directly, e.g. when you are already inside the container).
+Overrides: `JOBS=4`, `CORES="boom p870"`, `SIZE=train`, `REGIONS=4`,
+`DOCKER=0` (run when you are already inside the container).
 
 ## Defenses
 
 | `--defense` | Kind | What it does |
-|---|---|---|
+| --- | --- | --- |
 | `baseline` | — | Undefended core. |
 | `lfence` | software | Our custom-0 `spec.fence` barrier placed after the bounds check. Needs a recompiled binary, so it is used for the PoCs only. |
 | `fence` | hardware | Delays **every** load/store until no older branch is unresolved. Models "lfence after every branch" on unmodified binaries, so it is the fence data point for SPEC. |
@@ -42,7 +43,32 @@ outstanding (Delay-on-Miss + Value Prediction).
 ### Benchmarks
 
 The Spectre PoCs live in `benchmarks/spectre_poc/` and are built by
-`make benchmarks`. SPEC CPU2017 is licensed software and is **not** in this
-repo: drop each benchmark's sources and test inputs into
-`benchmarks/spec2017/<name>/{src,run}/` as described in
-`benchmarks/spec2017/MANIFEST.json`, then re-run `make benchmarks`.
+`make benchmarks`.
+
+SPEC CPU2017 is licensed software and is **not** in this repo. Copy each
+benchmark directory from a SPEC install verbatim
+(`cp -r $SPEC/benchspec/CPU/505.mcf_r benchmarks/spec2017/`) for the
+benchmarks listed in `benchmarks/spec2017/MANIFEST.json`. Sources, compiler
+flags and command lines are read from each benchmark's own `Spec/object.pm`.
+
+SPEC runs are too long to simulate in detail end to end, so performance
+numbers come from checkpointed regions:
+
+```sh
+make spec-build                  # cross-compile (also part of `make benchmarks`)
+make spec-count       SIZE=test  # atomic run to completion: inst counts + SimPoint BBVs
+make spec-simpoints  SIZE=test  # SimPoint 3.2 clustering (optional preview)
+make spec-checkpoints SIZE=test  # one checkpoint per SimPoint
+make spec-status      SIZE=test  # what is counted / checkpointed
+make perf             SIZE=test  # restore each region on every core x defense
+```
+
+Each region restores an atomic-CPU checkpoint into the O3 core, runs
+`WARMUP` instructions (default 20M), resets the statistics and measures
+`MEASURE` instructions (default 100M). Regions are SimPoints: SimPoint 3.2
+(`simpoint/`, built by `make simpoint`) clusters each invocation's basic
+block vectors into at most `MAXK` (default 15) representative intervals per
+benchmark, weighted by cluster size and invocation length. `METHOD=systematic`
+instead spreads `REGIONS` evenly spaced, equally weighted regions. A
+benchmark's IPC is the inverse of its weighted mean CPI. Checkpoints are taken once and shared by
+both cores and every defense. Intermediate files live in `work/spec/`.

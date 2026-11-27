@@ -323,43 +323,17 @@ def _gmean(xs):
     return prod ** (1.0 / len(xs))
 
 
-def perf_table(data):
-    """Normalized-IPC table. Printed as well as plotted: the fills sit below
-    3:1 against the surface, so the numbers must be legible without color."""
-    runs = [r for r in data["runs"] if r.get("suite") == "spec"]
-    if not runs:
+def perf_table(data, size):
+    import spec_results
+    agg = spec_results.aggregate(data["runs"], size)
+    if not agg:
         return {}
+    print(f"\n[{size} inputs]" + spec_results.table(agg, DEFENSE_ORDER))
+    norm = spec_results.normalize(agg)
     out = {}
-    for core in sorted({r["core"] for r in runs}):
-        base = {r["workload"]: r["stats"].get("ipc")
-                for r in runs if r["core"] == core and r["defense"] == "baseline"}
-        per_def = {}
-        for d in DEFENSE_ORDER:
-            vals = {}
-            for r in runs:
-                if r["core"] != core or r["defense"] != d:
-                    continue
-                b, i = base.get(r["workload"]), r["stats"].get("ipc")
-                if b and i:
-                    vals[r["workload"]] = i / b
-            if vals:
-                per_def[d] = vals
-        if per_def:
-            out[core] = per_def
-
-    for core, per_def in out.items():
-        loads = sorted({w for v in per_def.values() for w in v})
-        print(f"\n=== Normalized IPC vs. baseline — {core} ===")
-        print(f"  {'benchmark':20s} " +
-              " ".join(f"{d:>12s}" for d in per_def))
-        for w in loads:
-            print(f"  {w:20s} " +
-                  " ".join(f"{per_def[d].get(w, float('nan')):>12.3f}"
-                           for d in per_def))
-        print(f"  {'GMEAN':20s} " +
-              " ".join(f"{(_gmean([v for v in per_def[d].values()]) or 0):>12.3f}"
-                       for d in per_def))
-    return out
+    for (core, defense, bench), v in norm.items():
+        out.setdefault(core, {}).setdefault(defense, {})[bench] = v
+    return {core: {d: per[d] for d in DEFENSE_ORDER if d in per} for core, per in out.items()}
 
 
 def plot_perf(data):
@@ -374,7 +348,13 @@ def plot_perf(data):
         print(f"(matplotlib unavailable: {e}; table only)")
         return
 
-    table = perf_table(data)
+    sizes = sorted({r.get("size") for r in data["runs"] if r.get("suite") == "spec"} - {None})
+    for size in sizes:
+        _plot_perf_size(data, size, plt, np)
+
+
+def _plot_perf_size(data, size, plt, np):
+    table = perf_table(data, size)
     for core, per_def in table.items():
         defs_ = [d for d in DEFENSE_ORDER if d in per_def]
         loads = sorted({w for v in per_def.values() for w in v})
@@ -406,7 +386,7 @@ def plot_perf(data):
 
         ax.axhline(1.0, color="#52514e", lw=1, ls=(0, (4, 3)), zorder=0)
         ax.set_ylabel("IPC, normalized to baseline", fontsize=9, color="#0b0b0b")
-        ax.set_title(f"Cost of each Spectre defense — {core}",
+        ax.set_title(f"Cost of each Spectre defense — {core} (SPEC {size})",
                      fontsize=10, color="#0b0b0b", pad=10)
         ax.set_xticks(x)
         ax.set_xticklabels([c.replace("_r", "") for c in cats],
@@ -424,7 +404,7 @@ def plot_perf(data):
                   loc="upper center", bbox_to_anchor=(0.5, -0.14),
                   labelcolor="#52514e")
 
-        out = os.path.join(RESULTS, f"fig_perf_{core}.png")
+        out = os.path.join(RESULTS, f"fig_perf_{core}_{size}.png")
         fig.savefig(out, bbox_inches="tight", facecolor=fig.get_facecolor())
         plt.close(fig)
         print(f"wrote {out}")
