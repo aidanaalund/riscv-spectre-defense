@@ -161,13 +161,15 @@ STAT_KEYS = {
 }
 
 
-def parse_stats(path):
+def parse_stats(path, first_only=False):
     want = {k: None for k in STAT_KEYS}
     want.update({"l2_misses": None, "spt": {}})
     if not os.path.exists(path):
         return want
     with open(path) as f:
         for line in f:
+            if first_only and "End Simulation Statistics" in line:
+                break
             m = re.match(r"(\S+)\s+([\d.eE+-]+)", line)
             if not m:
                 continue
@@ -221,16 +223,19 @@ def parse_poc(stdout):
 def build_jobs(args):
     jobs = []
     for core in args.cores:
-        if args.suite == "poc":
-            for name, stem, ncpu, is_poc in POCS:
-                for d in args.defenses or POC_DEFENSES:
+        if args.suite in ("poc", "square"):
+            workloads = ([("square_multiply", "square_multiply", 1, False)]
+                         if args.suite == "square" else POCS)
+            defaults = ["baseline", "lfence"] if args.suite == "square" else POC_DEFENSES
+            for name, stem, ncpu, is_poc in workloads:
+                for d in args.defenses or defaults:
                     suffix = DEFENSES[d][1]
                     # The software barrier needs its own binary; skip the
                     # combination when that binary was not built.
                     binary = os.path.join(BIN, stem + suffix)
                     if not os.path.exists(binary):
                         continue
-                    jobs.append(dict(kind="poc", core=core, defense=d,
+                    jobs.append(dict(kind=args.suite, core=core, defense=d,
                                      name=name, binary=binary, argv=[],
                                      num_cpus=ncpu, cwd=None, is_poc=is_poc,
                                      max_insts=0, timeout=args.timeout))
@@ -272,6 +277,8 @@ def work(job):
                              job["max_insts"], job["timeout"], job.get("restore"),
                              job.get("warmup", 0), job.get("measure", 0), job.get("mem"),
                              job.get("prefetch"))
+    if job["kind"] == "square":
+        stats = parse_stats(os.path.join(outdir, "stats.txt"), first_only=True)
     rec = {"suite": job["kind"], "core": label, "model": job["core"],
            "prefetch": job.get("prefetch") or "default", "defense": job["defense"],
            "workload": job["name"], "binary": os.path.basename(job["binary"]),
@@ -290,6 +297,13 @@ def work(job):
         acc = rec["poc"].get("accuracy")
         msg = (f"leaked {acc['correct']}/{acc['total']}" if acc
                else "NO ACCURACY LINE")
+    elif job["kind"] == "square":
+        m = re.search(r"^operations (\d+)\nresult (\d+)\nPASS$", stdout, re.M)
+        if not m or not stats["numCycles"] or rec["exit"] != "exiting with last active thread context":
+            raise RuntimeError(f"square_multiply failed; inspect {outdir}/sim.out")
+        rec["operations"], rec["result"] = map(int, m.groups())
+        rec["cycles_per_operation"] = stats["numCycles"] / rec["operations"]
+        msg = f"PASS, {rec['cycles_per_operation']:.2f} cycles/op"
     elif job["kind"] == "spec":
         s = rec["stats"]
         msg = f"ipc={s['ipc']:.3f}" if s["ipc"] else "NO STATS"
@@ -331,7 +345,7 @@ def summarize(runs):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--suite", default="poc", choices=["poc", "spec", "sweep"])
+    ap.add_argument("--suite", default="poc", choices=["poc", "spec", "sweep", "square"])
     ap.add_argument("--cores", nargs="+", default=["boom"],
                     choices=["boom", "p870"])
     ap.add_argument("--defenses", nargs="+", default=None,
