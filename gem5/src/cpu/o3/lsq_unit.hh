@@ -281,6 +281,8 @@ class LSQUnit
      * memory system. */
     void completeDataAccess(PacketPtr pkt);
 
+    bool sendVpCheck(const DynInstPtr &inst);
+
     /** Squashes all instructions younger than a specific sequence number. */
     void squash(const InstSeqNum &squashed_num);
 
@@ -398,6 +400,10 @@ class LSQUnit
      * there are, false if there are not.
      */
     bool trySendPacket(bool isLoad, PacketPtr data_pkt);
+
+    void domHold(const DynInstPtr &inst, LSQRequest *request,
+                 bool after_miss);
+    bool domSpecMiss(const DynInstPtr &inst, LSQRequest *request);
 
 
     /** Debugging function to dump instructions in the LSQ. */

@@ -35,6 +35,7 @@
 
 #include <cstdint>
 #include <list>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -46,6 +47,8 @@
 
 namespace gem5
 {
+
+class BaseCache;
 
 namespace o3
 {
@@ -66,7 +69,8 @@ class SPT
      *         instruction set as Spt and only the condition differs.
      * Spt   - delay only transmitters whose address is secret.
      */
-    enum class Mode { None, Fence, Spt };
+    enum class Mode { None, Naive, Fence, Spt, Dom };
+    enum class Vp { None, Oracle, LastValue };
     enum class Untaint { None, Fwd, Bwd, Ideal };
 
     SPT(CPU *_cpu, const BaseO3CPUParams &p, unsigned num_phys_regs);
@@ -75,6 +79,15 @@ class SPT
     bool enabled() const { return mode != Mode::None; }
     /** Is taint tracking live (SPT proper)? */
     bool tracking() const { return mode == Mode::Spt; }
+    bool dom() const { return mode == Mode::Dom; }
+    bool domShadowed(const DynInstPtr &inst) const;
+
+    void noteDomSent(const DynInstPtr &inst);
+    void noteDomHit(const DynInstPtr &inst);
+    void noteDomHold(const DynInstPtr &inst, bool after_miss);
+    bool vpPredict(const DynInstPtr &inst, uint8_t *data, unsigned size);
+    void vpChecked(const DynInstPtr &inst, bool match);
+    void vpTrain(const DynInstPtr &inst);
 
     /** Taint queries. Untracked registers (x0, CSRs) are public. */
     bool isTainted(PhysRegIdPtr reg) const;
@@ -112,6 +125,10 @@ class SPT
     void updateVisibility(ThreadID tid);
     void propagateUntaint(ThreadID tid);
     bool backwardInvertible(const DynInstPtr &inst) const;
+    void domRelease(const DynInstPtr &inst);
+    void vpIssueCheck(ThreadID tid);
+    bool vpOracle(const DynInstPtr &inst, uint8_t *data, unsigned size);
+    bool vpLastValue(const DynInstPtr &inst, uint8_t *data, unsigned size);
 
     CPU *cpu;
     const Mode mode;
@@ -119,6 +136,25 @@ class SPT
     const Untaint untaintMode;
     const unsigned untaintWidth;
     const bool lazyImplicitFlow;
+    const bool paperShadows;
+    BaseCache *const l1d;
+
+    const Vp vp;
+    const double vpCoverage;
+    const double vpErrorRate;
+    const unsigned vpConfidence;
+    std::mt19937_64 vpRng;
+    std::uniform_real_distribution<double> vpUniform;
+
+    struct VpEntry
+    {
+        Addr pc = 0;
+        uint64_t value = 0;
+        unsigned size = 0;
+        unsigned confidence = 0;
+    };
+    std::vector<VpEntry> vpTable;
+    DynInstPtr vpInFlight[MaxThreads];
 
     /** One taint bit per renameable physical register (by flat index). */
     std::vector<uint8_t> taint;
@@ -140,6 +176,17 @@ class SPT
         statistics::Scalar deferredSquashes;
         statistics::Scalar raisedSquashes;
         statistics::Scalar untaintQueueFull;
+        statistics::Scalar domHitOnlyLoads;
+        statistics::Scalar domSpecHits;
+        statistics::Scalar domSpecMisses;
+        statistics::Scalar domHeld;
+        statistics::Scalar domReleases;
+        statistics::Scalar vpQueries;
+        statistics::Scalar vpPredictions;
+        statistics::Scalar vpInjectedErrors;
+        statistics::Scalar vpChecks;
+        statistics::Scalar vpCorrect;
+        statistics::Scalar vpWrong;
     } stats;
 };
 

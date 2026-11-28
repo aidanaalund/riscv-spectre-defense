@@ -146,6 +146,32 @@ smoke: ## Fast sanity check of the three defenses on one core
 	$(RUN) 'python3 scripts/run_experiment.py --suite poc --cores boom \
 	        --jobs $(JOBS) --only spectre_rand --dry-summary'
 
+# ----------------------------------------------------------------- aws ----
+AWS_HOST ?=
+AWS_KEY  ?=
+AWS_DIR  ?= riscv-spectre-defense
+AWS_SSH   = $(if $(AWS_KEY),-i $(AWS_KEY)) -o StrictHostKeyChecking=accept-new
+AWS_TAR   = work/aws/riscv-spectre-$(SIZE).tar.gz
+
+.PHONY: aws-bundle
+aws-bundle: ## Pack code, binaries and SIZE checkpoints for an EC2 run (docs/AWS.md)
+	SIZE=$(SIZE) scripts/aws/bundle.sh
+
+.PHONY: aws-upload
+aws-upload: ## Copy the bundle to AWS_HOST and unpack it into ~/AWS_DIR
+	@test -n "$(AWS_HOST)" || { echo "set AWS_HOST=ubuntu@<ip>"; exit 1; }
+	scp $(AWS_SSH) $(AWS_TAR) $(AWS_HOST):bundle.tar.gz
+	ssh $(AWS_SSH) $(AWS_HOST) 'mkdir -p $(AWS_DIR) && tar -xzf bundle.tar.gz -C $(AWS_DIR)'
+
+.PHONY: aws-fetch
+aws-fetch: ## Download results from AWS_HOST and merge them into results/
+	@test -n "$(AWS_HOST)" || { echo "set AWS_HOST=ubuntu@<ip>"; exit 1; }
+	mkdir -p work/aws
+	scp $(AWS_SSH) $(AWS_HOST):$(AWS_DIR)/work/aws/results-$(SIZE).tar.gz work/aws/
+	[ ! -f results/results.json ] || cp results/results.json results/results.local-$$(date +%Y%m%d-%H%M%S).json
+	tar -xzf work/aws/results-$(SIZE).tar.gz
+	@cat work/aws/summary.txt
+
 # -------------------------------------------------------------- docker ----
 .PHONY: docker-build
 docker-build: ## Build the toolchain image (tagged with your UID/GID)

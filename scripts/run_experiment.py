@@ -58,11 +58,16 @@ DEFENSES = {
     "spt_none": (["--defense", "spt", "--spt-untaint", "none"], ""),
     "spt_fwd":  (["--defense", "spt", "--spt-untaint", "fwd"], ""),
     "spt_ideal": (["--defense", "spt", "--spt-untaint", "ideal"], ""),
+    "naive":    (["--defense", "naive"], ""),
+    "dom":      (["--defense", "dom"], ""),
+    "dom_vp50": (["--defense", "dom", "--vp", "oracle", "--vp-coverage", "0.5"], ""),
+    "dom_vp100": (["--defense", "dom", "--vp", "oracle"], ""),
+    "dom_lvp":  (["--defense", "dom", "--vp", "lastvalue"], ""),
 }
 
 # Defenses in the headline comparison (what the report's figures show).
 MAIN_DEFENSES = ["baseline", "fence", "spt"]
-POC_DEFENSES = ["baseline", "lfence", "fence", "spt"]
+POC_DEFENSES = ["baseline", "lfence", "naive", "fence", "spt", "dom", "dom_vp100"]
 
 # PoC workloads: (name, binary stem, #cpus, is-poc)
 POCS = [

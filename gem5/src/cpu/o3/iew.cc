@@ -578,6 +578,12 @@ IEW::blockMemInst(const DynInstPtr& inst)
 }
 
 void
+IEW::deferMemInst(const DynInstPtr &inst)
+{
+    instQueue.deferMemInst(inst);
+}
+
+void
 IEW::retryMemInst(const DynInstPtr& inst)
 {
     instQueue.retryMemInst(inst);

@@ -186,6 +186,8 @@ class IEW
     /** Moves memory instruction onto the list of retry memory instructions */
     void retryMemInst(const DynInstPtr &inst);
 
+    void deferMemInst(const DynInstPtr &inst);
+
     /** Notifies that the cache has become unblocked */
     void cacheUnblocked();
 

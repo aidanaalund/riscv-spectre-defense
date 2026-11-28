@@ -210,9 +210,26 @@ class BaseO3CPU(BaseCPU):
     # spectre-defense project: microarchitectural Spectre defenses.
     specDefense = Param.String(
         "none",
-        "Hardware Spectre defense: none | fence (delay every load/store "
-        "until no older branch is unresolved; models lfence-after-branch on "
-        "unmodified binaries) | spt (delay only secret-dependent accesses)")
+        "Hardware Spectre defense: none | naive (memory ops wait for the ROB "
+        "head) | fence (delay every load/store until unshadowed) | spt "
+        "(delay only secret-dependent accesses) | dom (delay-on-miss)")
+    specShadows = Param.String(
+        "spectre",
+        "Shadow casters for naive/fence/dom: spectre (unresolved branches) "
+        "| paper (branches, stores with unknown address, untranslated "
+        "memory ops)")
+    domL1D = Param.BaseCache(
+        NULL, "L1 data cache that receives delay-on-miss releases")
+    vpPredictor = Param.String(
+        "none", "dom value predictor: none | oracle | lastvalue")
+    vpCoverage = Param.Float(
+        1.0, "oracle: fraction of shadowed misses that get a prediction")
+    vpErrorRate = Param.Float(
+        0.0, "fraction of predictions deliberately corrupted (testing)")
+    vpSeed = Param.UInt64(1, "seed for the value predictor's RNG")
+    vpTableEntries = Param.Unsigned(1024, "lastvalue: table entries")
+    vpConfidence = Param.Unsigned(
+        7, "lastvalue: matching commits needed before predicting")
     sptThreatModel = Param.String(
         "spectre",
         "SPT visibility point: spectre (older branches resolved) | "

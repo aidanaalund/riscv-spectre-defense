@@ -360,7 +360,9 @@ class Packet : public Printable, public Extensible<Packet>
 
         // Signal block present to squash prefetch and cache evict packets
         // through express snoop flag
-        BLOCK_CACHED          = 0x00010000
+        BLOCK_CACHED          = 0x00010000,
+
+        SPEC_MISS             = 0x00020000
     };
 
     Flags flags;
@@ -759,6 +761,8 @@ class Packet : public Printable, public Extensible<Packet>
     void setBlockCached()          { flags.set(BLOCK_CACHED); }
     bool isBlockCached() const     { return flags.isSet(BLOCK_CACHED); }
     void clearBlockCached()        { flags.clear(BLOCK_CACHED); }
+    void setSpecMiss()             { flags.set(SPEC_MISS); }
+    bool isSpecMiss() const        { return flags.isSet(SPEC_MISS); }
 
     /**
      * QoS Value getter
@@ -1398,6 +1402,8 @@ class Packet : public Printable, public Extensible<Packet>
     bool
     trySatisfyFunctional(PacketPtr other)
     {
+        if (other->isSpecMiss())
+            return false;
         if (other->isMaskedWrite()) {
             // Do not forward data if overlapping with a masked write
             if (_isSecure == other->isSecure() &&

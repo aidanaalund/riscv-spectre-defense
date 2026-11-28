@@ -43,7 +43,7 @@ class L1ICache(Cache):
 
 
 class L1DCache(Cache):
-    pass
+    honor_spec_hit_only = True
 
 
 class L2Cache(Cache):

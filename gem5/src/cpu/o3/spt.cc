@@ -5,6 +5,7 @@
 #include "cpu/o3/spt.hh"
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <unordered_set>
 
@@ -13,6 +14,10 @@
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "debug/SPT.hh"
+#include "mem/cache/base.hh"
+#include "mem/packet.hh"
+#include "mem/request.hh"
+#include "sim/faults.hh"
 
 namespace gem5
 {
@@ -37,9 +42,28 @@ SPT::Mode
 parseMode(const std::string &defense)
 {
     if (defense == "none") return SPT::Mode::None;
+    if (defense == "naive") return SPT::Mode::Naive;
     if (defense == "fence") return SPT::Mode::Fence;
     if (defense == "spt") return SPT::Mode::Spt;
-    fatal("specDefense must be none|fence|spt, got '%s'", defense);
+    if (defense == "dom") return SPT::Mode::Dom;
+    fatal("specDefense must be none|naive|fence|spt|dom, got '%s'", defense);
+}
+
+bool
+parseShadows(const std::string &s)
+{
+    if (s == "spectre") return false;
+    if (s == "paper") return true;
+    fatal("specShadows must be spectre|paper, got '%s'", s);
+}
+
+SPT::Vp
+parseVp(const std::string &s)
+{
+    if (s == "none") return SPT::Vp::None;
+    if (s == "oracle") return SPT::Vp::Oracle;
+    if (s == "lastvalue") return SPT::Vp::LastValue;
+    fatal("vpPredictor must be none|oracle|lastvalue, got '%s'", s);
 }
 
 bool
@@ -71,6 +95,15 @@ SPT::SPT(CPU *_cpu, const BaseO3CPUParams &p, unsigned num_phys_regs)
       untaintMode(parseUntaint(p.sptUntaint)),
       untaintWidth(p.sptUntaintWidth),
       lazyImplicitFlow(p.sptLazyImplicitFlow),
+      paperShadows(parseShadows(p.specShadows)),
+      l1d(p.domL1D),
+      vp(parseVp(p.vpPredictor)),
+      vpCoverage(p.vpCoverage),
+      vpErrorRate(p.vpErrorRate),
+      vpConfidence(p.vpConfidence),
+      vpRng(p.vpSeed),
+      vpUniform(0.0, 1.0),
+      vpTable(p.vpTableEntries),
       taint(num_phys_regs, 0),
       numPhysRegs(num_phys_regs),
       stats(_cpu)
@@ -78,6 +111,10 @@ SPT::SPT(CPU *_cpu, const BaseO3CPUParams &p, unsigned num_phys_regs)
     fatal_if(tracking() && untaintMode != Untaint::Ideal && untaintWidth == 0,
              "sptUntaintWidth must be > 0 (use sptUntaint=ideal for an "
              "unbounded untaint bandwidth)");
+    fatal_if(vp != Vp::None && !dom(),
+             "vpPredictor requires specDefense=dom");
+    fatal_if(vp == Vp::LastValue && vpTable.empty(),
+             "vpTableEntries must be > 0");
 }
 
 bool
@@ -139,9 +176,12 @@ SPT::gateBlocks(const DynInstPtr &inst) const
     switch (mode) {
       case Mode::None:
         return false;
+      case Mode::Naive:
       case Mode::Fence:
-        // Every transmitter waits for the visibility point.
         return inst->isMemRef() && !inst->specUnsquashable();
+      case Mode::Dom:
+        return inst->isLoad() && inst->domMissed() &&
+               !inst->specUnsquashable();
       case Mode::Spt:
         // Transmitters at the VP were declassified by tick(), so a tainted
         // address here always means "not yet unsquashable".
@@ -227,20 +267,47 @@ SPT::updateVisibility(ThreadID tid)
     // completed (Futuristic). A branch with a deferred squash counts as
     // unresolved: readyToCommit() is false while the squash is pending.
     bool prev_ok = true;
+    bool expect_target = false;
+    Addr target = 0;
     for (const DynInstPtr &inst : cpu->rob.getInstList(tid)) {
         if (inst->isSquashed())
             continue;
+
+        if (expect_target) {
+            expect_target = false;
+            if (inst->pcState().instAddr() != target)
+                prev_ok = false;
+        }
 
         inst->specUnsquashable(prev_ok);
 
         const bool complete = inst->readyToCommit() && inst->isExecuted() &&
                               inst->getFault() == NoFault;
-        if (futuristic) {
+        if (mode == Mode::Naive) {
+            prev_ok = false;
+        } else if (futuristic) {
             if (!complete)
                 prev_ok = false;
         } else if (inst->isControl() && !complete) {
             prev_ok = false;
         }
+        if (inst->isControl() && inst->isExecuted() && inst->mispredicted()) {
+            std::unique_ptr<PCStateBase> next(inst->pcState().clone());
+            inst->staticInst->advancePC(*next);
+            target = next->instAddr();
+            expect_target = true;
+        }
+        if (paperShadows && mode != Mode::Spt) {
+            if (inst->isStore() && !inst->effAddrValid())
+                prev_ok = false;
+            if (inst->isMemRef() && !inst->translationCompleted())
+                prev_ok = false;
+        }
+        if (inst->vpPending())
+            prev_ok = false;
+
+        if (dom() && inst->specUnsquashable() && inst->domHitPending())
+            domRelease(inst);
 
         // Declassify: a transmitter at the VP is about to leak its address
         // non-speculatively, so its address operand is now public.
@@ -348,6 +415,165 @@ SPT::tick()
         updateVisibility(tid);
         if (tracking())
             propagateUntaint(tid);
+        if (vp != Vp::None)
+            vpIssueCheck(tid);
+    }
+}
+
+bool
+SPT::domShadowed(const DynInstPtr &inst) const
+{
+    return dom() && !inst->specUnsquashable();
+}
+
+void
+SPT::noteDomSent(const DynInstPtr &inst)
+{
+    stats.domHitOnlyLoads++;
+    DPRINTF(SPT, "[sn:%llu] PC %s shadowed: hit-only access\n",
+            inst->seqNum, inst->pcState());
+}
+
+void
+SPT::noteDomHit(const DynInstPtr &inst)
+{
+    stats.domSpecHits++;
+    inst->domHitPending(true);
+}
+
+void
+SPT::noteDomHold(const DynInstPtr &inst, bool after_miss)
+{
+    if (after_miss)
+        stats.domSpecMisses++;
+    else
+        stats.domHeld++;
+    inst->domMissed(true);
+    noteDelayed(inst);
+    DPRINTF(SPT, "[sn:%llu] PC %s shadowed %s: held until unshadowed\n",
+            inst->seqNum, inst->pcState(),
+            after_miss ? "L1 miss" : "access");
+}
+
+void
+SPT::domRelease(const DynInstPtr &inst)
+{
+    inst->domHitPending(false);
+    if (!l1d)
+        return;
+    RequestPtr req = std::make_shared<Request>(
+        inst->effAddr, std::max(inst->effSize, 1u), 0,
+        cpu->dataRequestorId(), inst->pcState().instAddr(),
+        inst->contextId());
+    req->setPaddr(inst->physEffAddr);
+    l1d->specRelease(req);
+    stats.domReleases++;
+}
+
+bool
+SPT::vpOracle(const DynInstPtr &inst, uint8_t *data, unsigned size)
+{
+    if (vpUniform(vpRng) >= vpCoverage)
+        return false;
+    RequestPtr req = std::make_shared<Request>(
+        inst->physEffAddr, size, 0, cpu->dataRequestorId());
+    Packet pkt(req, MemCmd::ReadReq);
+    pkt.dataStatic(data);
+    cpu->iew.ldstQueue.getDataPort().sendFunctional(&pkt);
+    return true;
+}
+
+bool
+SPT::vpLastValue(const DynInstPtr &inst, uint8_t *data, unsigned size)
+{
+    const Addr pc = inst->pcState().instAddr();
+    const VpEntry &e = vpTable[(pc >> 1) % vpTable.size()];
+    if (e.pc != pc || e.size != size || e.confidence < vpConfidence)
+        return false;
+    std::memcpy(data, &e.value, size);
+    return true;
+}
+
+bool
+SPT::vpPredict(const DynInstPtr &inst, uint8_t *data, unsigned size)
+{
+    if (vp == Vp::None || size == 0 || size > sizeof(uint64_t))
+        return false;
+    stats.vpQueries++;
+    const bool hit = vp == Vp::Oracle ? vpOracle(inst, data, size)
+                                      : vpLastValue(inst, data, size);
+    if (!hit)
+        return false;
+    if (vpErrorRate > 0 && vpUniform(vpRng) < vpErrorRate) {
+        data[0] ^= 1;
+        stats.vpInjectedErrors++;
+    }
+    stats.vpPredictions++;
+    inst->vpPending(true);
+    DPRINTF(SPT, "[sn:%llu] PC %s shadowed L1 miss: value predicted\n",
+            inst->seqNum, inst->pcState());
+    return true;
+}
+
+void
+SPT::vpIssueCheck(ThreadID tid)
+{
+    DynInstPtr &busy = vpInFlight[tid];
+    if (busy && busy->isSquashed())
+        busy = nullptr;
+    if (busy)
+        return;
+    for (const DynInstPtr &inst : cpu->rob.getInstList(tid)) {
+        if (inst->isSquashed() || !inst->vpPending())
+            continue;
+        if (!inst->specUnsquashable() || inst->vpChecking())
+            return;
+        if (cpu->iew.ldstQueue.sendVpCheck(inst)) {
+            inst->vpChecking(true);
+            busy = inst;
+            stats.vpChecks++;
+        }
+        return;
+    }
+}
+
+void
+SPT::vpChecked(const DynInstPtr &inst, bool match)
+{
+    if (vpInFlight[inst->threadNumber] == inst)
+        vpInFlight[inst->threadNumber] = nullptr;
+    inst->vpChecking(false);
+    inst->vpPending(false);
+    if (match) {
+        stats.vpCorrect++;
+    } else {
+        stats.vpWrong++;
+        inst->fault = std::make_shared<ReExec>();
+    }
+    DPRINTF(SPT, "[sn:%llu] PC %s value prediction %s\n", inst->seqNum,
+            inst->pcState(), match ? "validated" : "wrong: re-execute");
+    cpu->wakeCPU();
+}
+
+void
+SPT::vpTrain(const DynInstPtr &inst)
+{
+    if (vp != Vp::LastValue || !inst->isLoad() || !inst->memData ||
+        !inst->effAddrValid() || inst->effSize == 0 ||
+        inst->effSize > sizeof(uint64_t)) {
+        return;
+    }
+    const Addr pc = inst->pcState().instAddr();
+    uint64_t value = 0;
+    std::memcpy(&value, inst->memData, inst->effSize);
+    VpEntry &e = vpTable[(pc >> 1) % vpTable.size()];
+    if (e.pc == pc && e.size == inst->effSize && e.value == value) {
+        e.confidence = std::min(e.confidence + 1, vpConfidence);
+    } else {
+        e.pc = pc;
+        e.size = inst->effSize;
+        e.value = value;
+        e.confidence = 0;
     }
 }
 
@@ -370,7 +596,29 @@ SPT::SPTStats::SPTStats(CPU *cpu)
       ADD_STAT(raisedSquashes, statistics::units::Count::get(),
                "Deferred squashes raised once the branch reached the VP"),
       ADD_STAT(untaintQueueFull, statistics::units::Count::get(),
-               "Cycles in which untaint candidates exceeded the bandwidth")
+               "Cycles in which untaint candidates exceeded the bandwidth"),
+      ADD_STAT(domHitOnlyLoads, statistics::units::Count::get(),
+               "Shadowed loads sent to the L1 as hit-only"),
+      ADD_STAT(domSpecHits, statistics::units::Count::get(),
+               "Hit-only loads served by an L1 hit"),
+      ADD_STAT(domSpecMisses, statistics::units::Count::get(),
+               "Hit-only loads that missed and were held"),
+      ADD_STAT(domHeld, statistics::units::Count::get(),
+               "Shadowed split/LLSC loads held without an access"),
+      ADD_STAT(domReleases, statistics::units::Count::get(),
+               "Deferred replacement updates sent to the L1"),
+      ADD_STAT(vpQueries, statistics::units::Count::get(),
+               "Shadowed L1 misses offered to the value predictor"),
+      ADD_STAT(vpPredictions, statistics::units::Count::get(),
+               "Shadowed L1 misses answered with a predicted value"),
+      ADD_STAT(vpInjectedErrors, statistics::units::Count::get(),
+               "Predictions deliberately corrupted (vpErrorRate)"),
+      ADD_STAT(vpChecks, statistics::units::Count::get(),
+               "Validation accesses issued"),
+      ADD_STAT(vpCorrect, statistics::units::Count::get(),
+               "Predictions confirmed by validation"),
+      ADD_STAT(vpWrong, statistics::units::Count::get(),
+               "Predictions refuted by validation (load re-executed)")
 {
 }
 

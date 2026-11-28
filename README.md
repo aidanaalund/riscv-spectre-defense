@@ -72,3 +72,7 @@ benchmark, weighted by cluster size and invocation length. `METHOD=systematic`
 instead spreads `REGIONS` evenly spaced, equally weighted regions. A
 benchmark's IPC is the inverse of its weighted mean CPI. Checkpoints are taken once and shared by
 both cores and every defense. Intermediate files live in `work/spec/`.
+
+The full matrix takes about 30–35 CPU-hours, so it is meant to run on a large EC2
+instance: `make aws-bundle` packs the code, binaries and checkpoints, and
+[docs/AWS.md](docs/AWS.md) walks through launching, running and fetching results.

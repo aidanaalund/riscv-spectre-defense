@@ -18,6 +18,9 @@ $CC --version | head -1
 $CC $CFLAGS custom/flush_reload_rv.c -o "$OUT/flush_reload_rv"
 echo "built $OUT/flush_reload_rv"
 
+$CC $CFLAGS custom/dom_check.c -o "$OUT/dom_check"
+echo "built $OUT/dom_check"
+
 # Spectre v1 — baseline (no defense) and lfence (defense) from one source.
 # Two training schedules: periodic (simple; beats history-free predictors) and
 # randomized run-length (-DRAND_TRAIN; aperiodic, defeats LTAGE). Each crossed

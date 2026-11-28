@@ -11,8 +11,8 @@ from m5.objects import Root
 
 import se_system as sysbuild
 
-DEFENSES = {"baseline": "no_defense", "lfence": "lfence",
-            "fence": "fence", "spt": "spt"}
+DEFENSES = {"baseline": "no_defense", "lfence": "lfence", "naive": "naive",
+            "fence": "fence", "spt": "spt", "dom": "dom"}
 
 
 def run_until(cpu, insts, cause):

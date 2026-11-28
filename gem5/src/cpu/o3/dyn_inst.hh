@@ -194,6 +194,10 @@ class DynInst : public ExecContext, public RefCounted
         SpecUnsquashable,      /// Reached the visibility point
         SpecPendingSquash,     /// Tainted mispredict: squash deferred
         SpecSquashRaised,      /// Deferred squash has been sent to commit
+        DomMissed,
+        DomHitPending,
+        VpPending,
+        VpChecking,
         MaxFlags
     };
 
@@ -789,7 +793,8 @@ class DynInst : public ExecContext, public RefCounted
     readyToCommit() const
     {
         return status[CanCommit] &&
-               (!instFlags[SpecPendingSquash] || status[Squashed]);
+               ((!instFlags[SpecPendingSquash] && !instFlags[VpPending]) ||
+                status[Squashed]);
     }
 
     void setAtCommit() { status.set(AtCommit); }
@@ -978,6 +983,14 @@ class DynInst : public ExecContext, public RefCounted
     void specPendingSquash(bool f) { instFlags[SpecPendingSquash] = f; }
     bool specSquashRaised() const { return instFlags[SpecSquashRaised]; }
     void specSquashRaised(bool f) { instFlags[SpecSquashRaised] = f; }
+    bool domMissed() const { return instFlags[DomMissed]; }
+    void domMissed(bool f) { instFlags[DomMissed] = f; }
+    bool domHitPending() const { return instFlags[DomHitPending]; }
+    void domHitPending(bool f) { instFlags[DomHitPending] = f; }
+    bool vpPending() const { return instFlags[VpPending]; }
+    void vpPending(bool f) { instFlags[VpPending] = f; }
+    bool vpChecking() const { return instFlags[VpChecking]; }
+    void vpChecking(bool f) { instFlags[VpChecking] = f; }
     /** Cycle at which the SPT gate first held this transmitter. */
     uint64_t specDelayStart = 0;
 

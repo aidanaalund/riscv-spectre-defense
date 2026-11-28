@@ -104,6 +104,11 @@ class BaseCache(ClockedObject):
     write_buffers = Param.Unsigned(8, "Number of write buffers")
 
     is_read_only = Param.Bool(False, "Is this cache read only (e.g. inst)")
+    honor_spec_hit_only = Param.Bool(
+        False,
+        "Serve SPEC_HIT_ONLY reads only on a hit, without touching "
+        "replacement or prefetcher state; answer misses with a spec-miss",
+    )
 
     prefetcher = Param.BasePrefetcher(NULL, "Prefetcher attached to cache")
 

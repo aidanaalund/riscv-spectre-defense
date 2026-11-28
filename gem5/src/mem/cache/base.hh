@@ -503,6 +503,8 @@ class BaseCache : public ClockedObject
     virtual void handleTimingReqHit(PacketPtr pkt, CacheBlk *blk,
                                     Tick request_time);
 
+    void handleSpecHitOnly(PacketPtr pkt);
+
     /*
      * Handle a timing request that missed in the cache
      *
@@ -944,6 +946,8 @@ class BaseCache : public ClockedObject
      */
     const bool isReadOnly;
 
+    const bool honorSpecHitOnly;
+
     /**
      * when a data expansion of a compressed block happens it will not be
      * able to co-allocate where it is at anymore. If true, the replacement
@@ -1144,6 +1148,10 @@ class BaseCache : public ClockedObject
          */
         statistics::Scalar dataContractions;
 
+        statistics::Scalar specHits;
+        statistics::Scalar specMisses;
+        statistics::Scalar specReleases;
+
         /** Per-command statistics */
         std::vector<std::unique_ptr<CacheCmdStats>> cmd;
     } stats;
@@ -1156,6 +1164,8 @@ class BaseCache : public ClockedObject
     ~BaseCache();
 
     void init() override;
+
+    void specRelease(const RequestPtr &req);
 
     Port &getPort(const std::string &if_name,
                   PortID idx=InvalidPortID) override;

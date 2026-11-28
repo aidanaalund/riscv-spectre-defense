@@ -42,6 +42,7 @@
 #include "cpu/o3/lsq.hh"
 
 #include <algorithm>
+#include <cstring>
 #include <list>
 #include <string>
 
@@ -442,9 +443,31 @@ LSQ::sendRetryResp()
     dcachePort.sendRetryResp();
 }
 
+LSQ::VpCheckState::VpCheckState(const DynInstPtr &i) : inst(i) {}
+
+LSQ::VpCheckState::~VpCheckState() {}
+
+bool
+LSQ::sendVpCheck(const DynInstPtr &inst)
+{
+    return thread[cpu->contextToThread(inst->contextId())].sendVpCheck(inst);
+}
+
 bool
 LSQ::recvTimingResp(PacketPtr pkt)
 {
+    if (auto *check = dynamic_cast<VpCheckState *>(pkt->senderState)) {
+        DynInstPtr inst = check->inst;
+        if (!inst->isSquashed()) {
+            cpu->spt.vpChecked(inst,
+                std::memcmp(pkt->getConstPtr<uint8_t>(), inst->memData,
+                            inst->effSize) == 0);
+        }
+        delete check;
+        delete pkt;
+        return true;
+    }
+
     if (pkt->isError())
         DPRINTF(LSQ, "Got error packet back for address: %#X\n",
                 pkt->getAddr());

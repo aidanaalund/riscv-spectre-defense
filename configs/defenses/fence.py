@@ -17,3 +17,4 @@ baselines: SPT's `--scheme=SpectreSafeFence` and the delay-on-miss paper's
 def apply(system, cpus, args):
     for cpu in cpus:
         cpu.specDefense = "fence"
+        cpu.specShadows = getattr(args, "shadows", "spectre")

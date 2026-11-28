@@ -159,6 +159,13 @@ LSQUnit::completeDataAccess(PacketPtr pkt)
         }
     }
 
+    if (pkt->isSpecMiss() && !inst->isSquashed()) {
+        if (!domSpecMiss(inst, request))
+            return;
+    } else if (pkt->req->isSpecHitOnly() && !inst->isSquashed()) {
+        cpu->spt.noteDomHit(inst);
+    }
+
     cpu->ppDataAccessComplete->notify(std::make_pair(inst, pkt));
 
     assert(!cpu->switchedOut());
@@ -1373,6 +1380,14 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
             load_inst->seqNum, load_inst->pcState());
     }
 
+    const bool dom_shadowed = cpu->spt.domShadowed(load_inst);
+    if (dom_shadowed && (request->isSplit() ||
+                         request->mainReq()->isLLSC() ||
+                         request->mainReq()->isLocalAccess())) {
+        domHold(load_inst, request, false);
+        return NoFault;
+    }
+
     DPRINTF(LSQUnit, "Read called, load idx: %i, store idx: %i, "
             "storeHead: %i addr: %#x%s\n",
             load_idx - 1, load_inst->sqIt._idx, storeQueue.head() - 1,
@@ -1618,6 +1633,13 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
     // if the request is not sent and cache is unblocked
     // then put the instruction into retry queue so we do not need
     // an exta cycle to re-issue and execute
+    if (dom_shadowed) {
+        request->mainReq()->setFlags(Request::SPEC_HIT_ONLY);
+        cpu->spt.noteDomSent(load_inst);
+    } else if (request->mainReq()->isSpecHitOnly()) {
+        request->mainReq()->clearFlags(Request::SPEC_HIT_ONLY);
+    }
+
     request->buildPackets();
     request->sendPacketToCache();
     if (!request->isSent()) {
@@ -1629,6 +1651,56 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
     }
 
     return NoFault;
+}
+
+void
+LSQUnit::domHold(const DynInstPtr &inst, LSQRequest *request, bool after_miss)
+{
+    loadQueue[inst->lqIdx].setRequest(nullptr);
+    request->discard();
+    inst->translationStarted(false);
+    inst->translationCompleted(false);
+    inst->effAddrValid(false);
+    cpu->spt.noteDomHold(inst, after_miss);
+    iewStage->deferMemInst(inst);
+    iewStage->wakeCPU();
+}
+
+bool
+LSQUnit::domSpecMiss(const DynInstPtr &inst, LSQRequest *request)
+{
+    if (!request->isSplit() &&
+        cpu->spt.vpPredict(inst, request->mainPacket()->getPtr<uint8_t>(),
+                           request->mainReq()->getSize())) {
+        return true;
+    }
+    domHold(inst, request, true);
+    return false;
+}
+
+bool
+LSQUnit::sendVpCheck(const DynInstPtr &inst)
+{
+    if (lsq->cacheBlocked() || !lsq->cachePortAvailable(true))
+        return false;
+    RequestPtr req = std::make_shared<Request>(
+        inst->effAddr, inst->effSize,
+        inst->memReqFlags,
+        cpu->dataRequestorId(), inst->pcState().instAddr(),
+        inst->contextId());
+    req->setPaddr(inst->physEffAddr);
+    PacketPtr pkt = Packet::createRead(req);
+    pkt->allocate();
+    pkt->senderState = new LSQ::VpCheckState(inst);
+    if (!dcachePort->sendTimingReq(pkt)) {
+        lsq->cacheBlocked(true);
+        ++stats.blockedByCache;
+        delete pkt->senderState;
+        delete pkt;
+        return false;
+    }
+    lsq->cachePortBusy(true);
+    return true;
 }
 
 Fault

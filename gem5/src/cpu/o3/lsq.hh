@@ -921,6 +921,15 @@ class LSQ
 
     RequestPort &getDataPort() { return dcachePort; }
 
+    struct VpCheckState : public Packet::SenderState
+    {
+        explicit VpCheckState(const DynInstPtr &i);
+        ~VpCheckState() override;
+        DynInstPtr inst;
+    };
+
+    bool sendVpCheck(const DynInstPtr &inst);
+
     void sendRetryResp();
 
   protected:

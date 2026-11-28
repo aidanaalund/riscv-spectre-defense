@@ -107,6 +107,7 @@ BaseCache::BaseCache(const BaseCacheParams &p, unsigned blk_size)
       forwardSnoops(true),
       clusivity(p.clusivity),
       isReadOnly(p.is_read_only),
+      honorSpecHitOnly(p.honor_spec_hit_only),
       replaceExpansions(p.replace_expansions),
       moveContractions(p.move_contractions),
       blocked(0),
@@ -471,6 +472,12 @@ BaseCache::recvTimingReq(PacketPtr pkt)
         blk->setCoherenceBits(CacheBlk::WritableBit);
     }
 
+    if (honorSpecHitOnly && pkt->req->isSpecHitOnly() && pkt->isRead() &&
+        !pkt->req->isUncacheable()) {
+        handleSpecHitOnly(pkt);
+        return;
+    }
+
     Cycles lat;
     CacheBlk *blk = nullptr;
     bool satisfied = false;
@@ -520,6 +527,48 @@ BaseCache::recvTimingReq(PacketPtr pkt)
         if (next_pf_time != MaxTick) {
             schedMemSideSendEvent(next_pf_time);
         }
+    }
+}
+
+void
+BaseCache::handleSpecHitOnly(PacketPtr pkt)
+{
+    CacheBlk *blk = tags->findBlock({pkt->getAddr(), pkt->isSecure()});
+    if (blk && blk->isSet(CacheBlk::ReadableBit)) {
+        incHitCount(pkt);
+        Cycles lat = calculateAccessLatency(blk, pkt->headerDelay,
+                                            lookupLatency);
+        pkt->headerDelay = pkt->payloadDelay = 0;
+        satisfyRequest(pkt, blk);
+        stats.specHits++;
+        handleTimingReqHit(pkt, blk, clockEdge(lat));
+        return;
+    }
+    Cycles lat = calculateTagOnlyLatency(pkt->headerDelay, lookupLatency);
+    pkt->headerDelay = pkt->payloadDelay = 0;
+    stats.specMisses++;
+    pkt->makeTimingResponse();
+    pkt->setSpecMiss();
+    cpuSidePort.schedTimingResp(pkt, clockEdge(lat));
+}
+
+void
+BaseCache::specRelease(const RequestPtr &req)
+{
+    Packet pkt(req, MemCmd::ReadReq);
+    Cycles lat;
+    CacheBlk *blk = tags->accessBlock(&pkt, lat);
+    if (!blk)
+        return;
+    stats.specReleases++;
+    ppHit->notify(CacheAccessProbeArg(&pkt, accessor));
+    if (prefetcher) {
+        if (blk->wasPrefetched())
+            blk->clearPrefetched();
+        Tick next_pf_time = std::max(
+            prefetcher->nextPrefetchReadyTime(), clockEdge());
+        if (next_pf_time != MaxTick)
+            schedMemSideSendEvent(next_pf_time);
     }
 }
 
@@ -2336,6 +2385,12 @@ BaseCache::CacheStats::CacheStats(BaseCache &c)
              "number of data expansions"),
     ADD_STAT(dataContractions, statistics::units::Count::get(),
              "number of data contractions"),
+    ADD_STAT(specHits, statistics::units::Count::get(),
+             "SPEC_HIT_ONLY reads served without a replacement update"),
+    ADD_STAT(specMisses, statistics::units::Count::get(),
+             "SPEC_HIT_ONLY reads answered with a spec-miss"),
+    ADD_STAT(specReleases, statistics::units::Count::get(),
+             "Deferred replacement updates applied by specRelease"),
     cmd(MemCmd::NUM_MEM_CMDS)
 {
     for (int idx = 0; idx < MemCmd::NUM_MEM_CMDS; ++idx)
