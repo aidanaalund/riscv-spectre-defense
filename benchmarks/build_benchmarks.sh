@@ -21,6 +21,13 @@ echo "built $OUT/flush_reload_rv"
 $CC $CFLAGS custom/dom_check.c -o "$OUT/dom_check"
 echo "built $OUT/dom_check"
 
+SQFLAGS="-fno-if-conversion -fno-if-conversion2 -I../gem5/include"
+M5OPS=../gem5/util/m5/src/abi/riscv/m5op.S
+$CC $CFLAGS $SQFLAGS custom/square_multiply.c "$M5OPS" -o "$OUT/square_multiply"
+echo "built $OUT/square_multiply"
+$CC $CFLAGS $SQFLAGS -DUSE_LFENCE custom/square_multiply.c "$M5OPS" -o "$OUT/square_multiply_lfence"
+echo "built $OUT/square_multiply_lfence"
+
 # Spectre v1 — baseline (no defense) and lfence (defense) from one source.
 # Two training schedules: periodic (simple; beats history-free predictors) and
 # randomized run-length (-DRAND_TRAIN; aperiodic, defeats LTAGE). Each crossed
