@@ -12,13 +12,12 @@ SHUTDOWN="${SHUTDOWN:-0}"
 ONLY="${ONLY:-}"
 only_arg=${ONLY:+--only $ONLY}
 
-cpus=$(nproc)
-mem_gb=$(awk '/MemTotal/{print int($2/1048576)}' /proc/meminfo)
+. scripts/aws/env.sh
+cpus=$CPUS
+mem_gb=$MEM_GB
 auto=$(( cpus - 1 < mem_gb * 10 / 16 ? cpus - 1 : mem_gb * 10 / 16 ))
 JOBS="${JOBS:-$(( auto > 0 ? auto : 1 ))}"
 
-DOCKER=(docker)
-docker info >/dev/null 2>&1 || DOCKER=(sudo docker)
 mkdir -p work/aws
 LOG=work/aws/run.log
 SUMMARY=work/aws/summary.txt
@@ -57,6 +56,6 @@ tar -czf "work/aws/results-$SIZE.tar.gz" results/results.json -T work/aws/files.
     "$LOG" "$SUMMARY"
 echo "packed work/aws/results-$SIZE.tar.gz" | tee -a "$LOG"
 
-if [ "$SHUTDOWN" = 1 ]; then
+if [ "$SHUTDOWN" = 1 ] && [ "$(uname -s)" = Linux ]; then
     sudo shutdown -h +2 "spectre matrix finished"
 fi

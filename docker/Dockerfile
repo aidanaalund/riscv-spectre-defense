@@ -1,12 +1,4 @@
-# gem5 RV64GC Spectre-defense dev environment.
-#
-# Thin layer on top of the OFFICIAL gem5 dependencies image. That base already
-# provides gem5's full build stack on Ubuntu 24.04 with GCC 13.3 -- which is
-# important: gem5 supports GCC 11-14.2, and a newer host GCC (e.g. GCC 16 on
-# CachyOS) MISCOMPILES gem5's O3 CPU model so the simulator faults on every
-# program. Building inside this image sidesteps that with no host setup.
-#
-# We add only what the base lacks for THIS project:
+# gem5's full build stack on Ubuntu 24.04 with build dependencies for our project:
 #   - the riscv64-linux-gnu cross compiler (to build the rv64gc benchmarks)
 #   - matplotlib + numpy (for scripts/plot_results.py)
 #
@@ -21,11 +13,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3-matplotlib python3-numpy \
         file less vim \
     && rm -rf /var/lib/apt/lists/*
-
-# NOTE: deliberately do NOT set ENV CC/CXX here. The base image's default gcc is
-# already 13.3 (gem5-supported), and a global CC=gcc would hijack the benchmark
-# cross-build (build_benchmarks.sh honours $CC, defaulting to riscv64-linux-gnu-gcc).
-# build-gem5.sh picks the compiler for gem5's scons build itself.
 
 # Run as a non-root user whose files on the mounted volume stay editable on the
 # host. Override UID/GID at build time to match your host user:

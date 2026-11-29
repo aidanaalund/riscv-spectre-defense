@@ -21,5 +21,5 @@ paths=(Makefile README.md configs scripts docker docs gem5 benchmarks/bin
 
 mkdir -p "$(dirname "$OUT")"
 tar -czf "$OUT" "${excludes[@]}" "${paths[@]}"
-sha256sum "$OUT" | tee "$OUT.sha256"
+shasum -a 256 "$OUT" | tee "$OUT.sha256"
 du -h "$OUT"
