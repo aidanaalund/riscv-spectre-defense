@@ -198,6 +198,8 @@ class DynInst : public ExecContext, public RefCounted
         DomHitPending,
         VpPending,
         VpChecking,
+        SptShadowPublic,       /// L1D bytes it read were public (shadow L1)
+        SptDataPublic,         /// Store data was public at commit
         MaxFlags
     };
 
@@ -991,6 +993,10 @@ class DynInst : public ExecContext, public RefCounted
     void vpPending(bool f) { instFlags[VpPending] = f; }
     bool vpChecking() const { return instFlags[VpChecking]; }
     void vpChecking(bool f) { instFlags[VpChecking] = f; }
+    bool sptShadowPublic() const { return instFlags[SptShadowPublic]; }
+    void sptShadowPublic(bool f) { instFlags[SptShadowPublic] = f; }
+    bool sptDataPublic() const { return instFlags[SptDataPublic]; }
+    void sptDataPublic(bool f) { instFlags[SptDataPublic] = f; }
     /** Cycle at which the SPT gate first held this transmitter. */
     uint64_t specDelayStart = 0;
 

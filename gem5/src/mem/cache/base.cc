@@ -832,6 +832,11 @@ BaseCache::functionalAccess(PacketPtr pkt, bool from_cpu_side)
         && pkt->trySatisfyFunctional(&cbpw, blk_addr, is_secure, blkSize,
                                      blk->data);
 
+    // spectre-defense: a functional write (e.g. an SE-mode syscall) has
+    // just overwritten the block's data in place.
+    if (specShadow && blk && blk->isValid() && pkt->isWrite())
+        specShadow->shadowWrite(pkt);
+
     // data we have is dirty if marked as such or if we have an
     // in-service MSHR that is pending a modified line
     bool have_dirty =
@@ -883,6 +888,15 @@ BaseCache::updateBlockData(CacheBlk *blk, const PacketPtr cpkt,
     // Actually perform the data update
     if (cpkt) {
         cpkt->writeDataToBlock(blk->data, blkSize);
+    }
+
+    // spectre-defense: a request writing the block (store, SC, writeback
+    // from above) vs. a fill (response) or an invalidation (no packet).
+    if (specShadow) {
+        if (cpkt && cpkt->isRequest())
+            specShadow->shadowWrite(cpkt);
+        else
+            specShadow->shadowReset(regenerateBlkAddr(blk));
     }
 
     if (ppDataUpdate->hasListeners()) {
@@ -941,6 +955,8 @@ BaseCache::cmpAndSwap(CacheBlk *blk, PacketPtr pkt)
     if (overwrite_mem) {
         std::memcpy(blk_data, &overwrite_val, pkt->getSize());
         blk->setCoherenceBits(CacheBlk::DirtyBit);
+        if (specShadow)
+            specShadow->shadowWrite(pkt);
 
         if (ppDataUpdate->hasListeners()) {
             data_update.newData = std::vector<uint64_t>(blk->data,
@@ -1228,6 +1244,8 @@ BaseCache::satisfyRequest(PacketPtr pkt, CacheBlk *blk, bool, bool)
 
             // execute AMO operation
             (*(pkt->getAtomicOp()))(blk_data);
+            if (specShadow)
+                specShadow->shadowWrite(pkt);
 
             // Inform of this block's data contents update
             if (ppDataUpdate->hasListeners()) {
@@ -1266,6 +1284,8 @@ BaseCache::satisfyRequest(PacketPtr pkt, CacheBlk *blk, bool, bool)
         // all read responses have a data payload
         assert(pkt->hasRespData());
         pkt->setDataFromBlock(blk->data, blkSize);
+        if (specShadow)
+            specShadow->shadowRead(pkt);
     } else if (pkt->isUpgrade()) {
         // sanity check
         assert(!pkt->hasSharers());

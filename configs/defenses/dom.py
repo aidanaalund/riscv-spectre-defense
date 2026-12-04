@@ -16,7 +16,7 @@ def apply(system, cpus, args):
     for cpu in cpus:
         cpu.specDefense = "dom"
         cpu.specShadows = args.shadows
-        cpu.domL1D = cpu.dcache
+        cpu.specL1D = cpu.dcache
         cpu.vpPredictor = args.vp
         cpu.vpCoverage = args.vp_coverage
         cpu.vpErrorRate = args.vp_error_rate

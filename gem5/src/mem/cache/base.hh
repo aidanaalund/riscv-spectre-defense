@@ -61,6 +61,7 @@
 #include "mem/cache/cache_blk.hh"
 #include "mem/cache/cache_probe_arg.hh"
 #include "mem/cache/mshr_queue.hh"
+#include "mem/cache/spec_shadow.hh"
 #include "mem/cache/tags/base.hh"
 #include "mem/cache/write_queue.hh"
 #include "mem/packet.hh"
@@ -948,6 +949,9 @@ class BaseCache : public ClockedObject
 
     const bool honorSpecHitOnly;
 
+    /** spectre-defense: SPT shadow L1, if one is attached. */
+    SpecShadowObserver *specShadow = nullptr;
+
     /**
      * when a data expansion of a compressed block happens it will not be
      * able to co-allocate where it is at anymore. If true, the replacement
@@ -1166,6 +1170,15 @@ class BaseCache : public ClockedObject
     void init() override;
 
     void specRelease(const RequestPtr &req);
+
+    /** Attach a shadow-L1 observer (see SpecShadowObserver). */
+    void
+    setSpecShadow(SpecShadowObserver *obs)
+    {
+        fatal_if(specShadow && obs && specShadow != obs,
+                 "%s: a shadow L1 observer is already attached", name());
+        specShadow = obs;
+    }
 
     Port &getPort(const std::string &if_name,
                   PortID idx=InvalidPortID) override;

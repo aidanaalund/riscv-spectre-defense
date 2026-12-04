@@ -22,7 +22,16 @@
  *  - Untaint propagation: forward (an ALU result computed only from public
  *    operands is public) and backward (for invertible ops, a public result
  *    and all-but-one public operands make the last operand public). Load
- *    results are never untainted by propagation (no shadow memory yet).
+ *    results are never untainted by forward propagation.
+ *  - Shadow L1 (sptShadow=l1, the paper's full SPT, Sections 6.8 and 7.5):
+ *    byte-granular taint for the data in this core's L1D, kept in the core
+ *    and driven by the L1D's own fill/eviction decisions through
+ *    SpecShadowObserver. A filled line is all secret. A committed store
+ *    overwrites its bytes with its data operand's taint; a load whose
+ *    destination is already public makes the bytes it reads public. A load
+ *    that reads only public bytes gets a public destination, once the
+ *    store-to-load implicit branch is public too (STLPublic, Section 6.7).
+ *    sptShadow=mem is the idealized "ShadowMem": evictions keep the taint.
  *  - Implicit flow ("Lazy"): a mispredicted branch with tainted operands that
  *    is not yet unsquashable defers its squash until it is.
  *
@@ -37,12 +46,14 @@
 #include <list>
 #include <random>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "base/statistics.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/limits.hh"
 #include "cpu/reg_class.hh"
+#include "mem/cache/spec_shadow.hh"
 #include "params/BaseO3CPU.hh"
 
 namespace gem5
@@ -55,7 +66,7 @@ namespace o3
 
 class CPU;
 
-class SPT
+class SPT : public SpecShadowObserver
 {
   public:
     /**
@@ -72,6 +83,8 @@ class SPT
     enum class Mode { None, Naive, Fence, Spt, Dom };
     enum class Vp { None, Oracle, LastValue };
     enum class Untaint { None, Fwd, Bwd, Ideal };
+    /** Taint tracking of memory data: none, shadow L1, shadow memory. */
+    enum class Shadow { None, L1, Mem };
 
     SPT(CPU *_cpu, const BaseO3CPUParams &p, unsigned num_phys_regs);
 
@@ -97,6 +110,18 @@ class SPT
 
     /** Rename hook: a freshly allocated destination register is secret. */
     void taintRenamedDest(PhysRegIdPtr reg);
+
+    /**
+     * Commit hook: record whether a store's data is public, for the shadow
+     * L1. Must run at commit, while the store's source registers are still
+     * mapped (a freed register can be reallocated and untainted).
+     */
+    void noteCommit(const DynInstPtr &inst);
+
+    /** Shadow L1 (SpecShadowObserver), called by the L1D. */
+    void shadowRead(PacketPtr pkt) override;
+    void shadowWrite(PacketPtr pkt) override;
+    void shadowReset(Addr blk_addr) override;
 
     /** IEW hook: must this transmitter be held back right now? */
     bool gateBlocks(const DynInstPtr &inst) const;
@@ -125,6 +150,9 @@ class SPT
     void updateVisibility(ThreadID tid);
     void propagateUntaint(ThreadID tid);
     bool backwardInvertible(const DynInstPtr &inst) const;
+    bool storeDataTainted(const DynInstPtr &inst) const;
+    /** Public-byte mask of [addr, addr+size) within addr's line. */
+    uint64_t lineMask(Addr addr, unsigned size) const;
     void domRelease(const DynInstPtr &inst);
     void vpIssueCheck(ThreadID tid);
     bool vpOracle(const DynInstPtr &inst, uint8_t *data, unsigned size);
@@ -138,6 +166,7 @@ class SPT
     const bool lazyImplicitFlow;
     const bool paperShadows;
     BaseCache *const l1d;
+    const Shadow shadow;
 
     const Vp vp;
     const double vpCoverage;
@@ -160,6 +189,14 @@ class SPT
     std::vector<uint8_t> taint;
     const unsigned numPhysRegs;
 
+    /**
+     * Shadow L1: line address -> one bit per byte, set = PUBLIC. A line
+     * with no entry is all secret, which is the state of every freshly
+     * filled line, so an eviction or fill just erases the entry.
+     */
+    std::unordered_map<Addr, uint64_t> shadowLines;
+    unsigned blkSize = 0;
+
     /** Mispredicted tainted branches whose squash is deferred. */
     std::list<DynInstPtr> pending[MaxThreads];
 
@@ -176,6 +213,13 @@ class SPT
         statistics::Scalar deferredSquashes;
         statistics::Scalar raisedSquashes;
         statistics::Scalar untaintQueueFull;
+        statistics::Scalar shadowReads;
+        statistics::Scalar shadowPublicReads;
+        statistics::Scalar shadowUntaints;
+        statistics::Scalar shadowLoadDeclassify;
+        statistics::Scalar shadowPublicStores;
+        statistics::Scalar shadowSecretStores;
+        statistics::Scalar shadowEvictions;
         statistics::Scalar domHitOnlyLoads;
         statistics::Scalar domSpecHits;
         statistics::Scalar domSpecMisses;

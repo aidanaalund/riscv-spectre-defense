@@ -13,6 +13,7 @@
 #include "base/trace.hh"
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
+#include "cpu/o3/lsq.hh"
 #include "debug/SPT.hh"
 #include "mem/cache/base.hh"
 #include "mem/packet.hh"
@@ -66,6 +67,15 @@ parseVp(const std::string &s)
     fatal("vpPredictor must be none|oracle|lastvalue, got '%s'", s);
 }
 
+SPT::Shadow
+parseShadow(const std::string &s)
+{
+    if (s == "none") return SPT::Shadow::None;
+    if (s == "l1") return SPT::Shadow::L1;
+    if (s == "mem") return SPT::Shadow::Mem;
+    fatal("sptShadow must be none|l1|mem, got '%s'", s);
+}
+
 bool
 parseFuturistic(const std::string &s)
 {
@@ -96,7 +106,8 @@ SPT::SPT(CPU *_cpu, const BaseO3CPUParams &p, unsigned num_phys_regs)
       untaintWidth(p.sptUntaintWidth),
       lazyImplicitFlow(p.sptLazyImplicitFlow),
       paperShadows(parseShadows(p.specShadows)),
-      l1d(p.domL1D),
+      l1d(p.specL1D),
+      shadow(parseShadow(p.sptShadow)),
       vp(parseVp(p.vpPredictor)),
       vpCoverage(p.vpCoverage),
       vpErrorRate(p.vpErrorRate),
@@ -115,6 +126,20 @@ SPT::SPT(CPU *_cpu, const BaseO3CPUParams &p, unsigned num_phys_regs)
              "vpPredictor requires specDefense=dom");
     fatal_if(vp == Vp::LastValue && vpTable.empty(),
              "vpTableEntries must be > 0");
+
+    if (shadow != Shadow::None) {
+        // As in the original artifact, memory taint tracking only makes
+        // sense on top of register untainting.
+        fatal_if(!tracking() || untaintMode == Untaint::None,
+                 "sptShadow=l1|mem requires specDefense=spt with "
+                 "sptUntaint != none");
+        fatal_if(!l1d, "sptShadow=l1|mem requires specL1D (the L1D)");
+        blkSize = l1d->getBlockSize();
+        fatal_if(blkSize == 0 || blkSize > 64 || (blkSize & (blkSize - 1)),
+                 "shadow L1 supports power-of-two lines up to 64 B, L1D "
+                 "has %u", blkSize);
+        l1d->setSpecShadow(this);
+    }
 }
 
 bool
@@ -168,6 +193,121 @@ SPT::taintRenamedDest(PhysRegIdPtr reg)
         return;
     taint[reg->flatIndex()] = 1;
     stats.taintedAtRename++;
+}
+
+bool
+SPT::storeDataTainted(const DynInstPtr &inst) const
+{
+    // Source 0 is the address; every other source feeds the stored data.
+    for (int i = 1; i < inst->numSrcRegs(); i++) {
+        if (srcTainted(inst, i))
+            return true;
+    }
+    return false;
+}
+
+void
+SPT::noteCommit(const DynInstPtr &inst)
+{
+    if (shadow != Shadow::None && inst->isStore() && !inst->isAtomic())
+        inst->sptDataPublic(!storeDataTainted(inst));
+}
+
+uint64_t
+SPT::lineMask(Addr addr, unsigned size) const
+{
+    const unsigned off = addr & (blkSize - 1);
+    assert(size > 0 && off + size <= blkSize);
+    const uint64_t ones = size >= 64 ? ~uint64_t(0)
+                                     : (uint64_t(1) << size) - 1;
+    return ones << off;
+}
+
+void
+SPT::shadowRead(PacketPtr pkt)
+{
+    auto *req = pkt->findNextSenderState<LSQ::LSQRequest>();
+    if (!req)
+        return;     // not a load from this core's LSQ (e.g. page walker)
+    const DynInstPtr &inst = req->instruction();
+    // A squashed load's destination register may already be reallocated,
+    // so its taint says nothing about this data. Split loads stay secret
+    // (conservative; they are rare and need both halves to agree).
+    if (!inst || inst->isSquashed() || !inst->isLoad() || inst->isAtomic() ||
+        inst->numDestRegs() == 0 || req->isSplit()) {
+        return;
+    }
+
+    stats.shadowReads++;
+    const Addr line = pkt->getAddr() & ~Addr(blkSize - 1);
+    const uint64_t mask = lineMask(pkt->getAddr(), pkt->getSize());
+    auto it = shadowLines.find(line);
+    bool pub = it != shadowLines.end() && (it->second & mask) == mask;
+
+    // Rule 2 (Section 6.8): the load's destination is already public, so
+    // the bytes it reads are public too. The shadow L1 is accessed in
+    // parallel with the L1D, so this sees exactly the data being read.
+    PhysRegIdPtr dest = inst->renamedDestIdx(0);
+    if (!pub && tracked(dest) && !isTainted(dest)) {
+        shadowLines[line] |= mask;
+        stats.shadowLoadDeclassify++;
+        DPRINTF(SPT, "[sn:%llu] PC %s public load: bytes %#x+%u now public\n",
+                inst->seqNum, inst->pcState(), pkt->getAddr(),
+                pkt->getSize());
+        return;
+    }
+    if (pub)
+        stats.shadowPublicReads++;
+    inst->sptShadowPublic(pub);
+}
+
+void
+SPT::shadowWrite(PacketPtr pkt)
+{
+    // Only a plain committed store whose data operand was public writes
+    // public bytes. Everything else (AMOs, functional writes, writebacks,
+    // stores with secret data) makes the written bytes secret.
+    bool pub = false;
+    bool from_store = false;
+    if (auto *req = pkt->findNextSenderState<LSQ::LSQRequest>()) {
+        const DynInstPtr &inst = req->instruction();
+        from_store = inst && inst->isStore() && !inst->isAtomic();
+        pub = from_store && inst->sptDataPublic();
+    }
+    if (from_store) {
+        if (pub)
+            stats.shadowPublicStores++;
+        else
+            stats.shadowSecretStores++;
+    }
+
+    Addr addr = pkt->getAddr();
+    const Addr end = addr + pkt->getSize();
+    while (addr < end) {
+        const Addr line = addr & ~Addr(blkSize - 1);
+        const Addr stop = std::min<Addr>(end, line + blkSize);
+        const uint64_t mask = lineMask(addr, stop - addr);
+        if (pub) {
+            shadowLines[line] |= mask;
+        } else {
+            auto it = shadowLines.find(line);
+            if (it != shadowLines.end() && !(it->second &= ~mask))
+                shadowLines.erase(it);
+        }
+        addr = stop;
+    }
+}
+
+void
+SPT::shadowReset(Addr blk_addr)
+{
+    // ShadowMem keeps taint across evictions (bottomless). Note this also
+    // ignores invalidations by other cores' writes, so it is an idealized
+    // single-core configuration, as in the original artifact.
+    if (shadow == Shadow::Mem)
+        return;
+    if (shadowLines.erase(blk_addr & ~Addr(blkSize - 1)))
+        stats.shadowEvictions++;
 }
 
 bool
@@ -269,6 +409,11 @@ SPT::updateVisibility(ThreadID tid)
     bool prev_ok = true;
     bool expect_target = false;
     Addr target = 0;
+    // Shadow L1: has an older in-flight store a secret address? Such a
+    // store might alias a younger load, so making that load's result
+    // public would reveal whether it aliases (STLPublic, Section 6.7).
+    // Committed stores were declassified at the VP, so the ROB suffices.
+    bool secret_store_before = false;
     for (const DynInstPtr &inst : cpu->rob.getInstList(tid)) {
         if (inst->isSquashed())
             continue;
@@ -317,6 +462,22 @@ SPT::updateVisibility(ThreadID tid)
             DPRINTF(SPT, "[sn:%llu] PC %s at VP: address declassified\n",
                     inst->seqNum, inst->pcState());
         }
+
+        // Shadow L1: the load read only public bytes from the L1D, and
+        // STLPublic holds, so its result is public.
+        if (inst->sptShadowPublic() && !secret_store_before &&
+            !addrTainted(inst)) {
+            inst->sptShadowPublic(false);
+            PhysRegIdPtr dest = inst->renamedDestIdx(0);
+            if (isTainted(dest)) {
+                setTaint(dest, false);
+                stats.shadowUntaints++;
+                DPRINTF(SPT, "[sn:%llu] PC %s load of public L1D bytes: "
+                        "result untainted\n", inst->seqNum, inst->pcState());
+            }
+        }
+        if ((inst->isStore() || inst->isAtomic()) && addrTainted(inst))
+            secret_store_before = true;
     }
 }
 
@@ -597,6 +758,20 @@ SPT::SPTStats::SPTStats(CPU *cpu)
                "Deferred squashes raised once the branch reached the VP"),
       ADD_STAT(untaintQueueFull, statistics::units::Count::get(),
                "Cycles in which untaint candidates exceeded the bandwidth"),
+      ADD_STAT(shadowReads, statistics::units::Count::get(),
+               "Loads served by the L1D that looked up the shadow L1"),
+      ADD_STAT(shadowPublicReads, statistics::units::Count::get(),
+               "Shadow L1 lookups that found every byte read public"),
+      ADD_STAT(shadowUntaints, statistics::units::Count::get(),
+               "Load results untainted by the shadow L1 (SL1Untaints)"),
+      ADD_STAT(shadowLoadDeclassify, statistics::units::Count::get(),
+               "Loads with a public result that made L1D bytes public"),
+      ADD_STAT(shadowPublicStores, statistics::units::Count::get(),
+               "Stores that wrote public data to the L1D"),
+      ADD_STAT(shadowSecretStores, statistics::units::Count::get(),
+               "Stores that wrote secret data to the L1D"),
+      ADD_STAT(shadowEvictions, statistics::units::Count::get(),
+               "L1D fills/invalidations that discarded public bytes"),
       ADD_STAT(domHitOnlyLoads, statistics::units::Count::get(),
                "Shadowed loads sent to the L1 as hit-only"),
       ADD_STAT(domSpecHits, statistics::units::Count::get(),

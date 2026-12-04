@@ -218,8 +218,10 @@ class BaseO3CPU(BaseCPU):
         "Shadow casters for naive/fence/dom: spectre (unresolved branches) "
         "| paper (branches, stores with unknown address, untranslated "
         "memory ops)")
-    domL1D = Param.BaseCache(
-        NULL, "L1 data cache that receives delay-on-miss releases")
+    specL1D = Param.BaseCache(
+        NULL,
+        "This core's L1 data cache: receives delay-on-miss releases (dom) "
+        "and drives the shadow L1 (spt with sptShadow=l1|mem)")
     vpPredictor = Param.String(
         "none", "dom value predictor: none | oracle | lastvalue")
     vpCoverage = Param.Float(
@@ -240,6 +242,12 @@ class BaseO3CPU(BaseCPU):
         3, "SPT untaint broadcasts per cycle (ignored for ideal)")
     sptLazyImplicitFlow = Param.Bool(
         True, "SPT: defer squashes of mispredicted tainted branches")
+    sptShadow = Param.String(
+        "none",
+        "SPT taint tracking of memory data: none | l1 (shadow L1, byte "
+        "taint for lines in specL1D; the paper's full SPT) | mem (shadow "
+        "memory: as l1 but evictions keep the taint, the paper's "
+        "idealized ShadowMem)")
 
     recvRespThrottling = Param.Bool(
         False, "Enable load receive response throttling in the LSQ"

@@ -310,8 +310,11 @@ DEFENSE_LABEL = {
     "spt_none":  "SPT (no untaint)",
     "spt_fwd":   "SPT (forward untaint)",
     "spt_ideal": "SPT (ideal untaint)",
+    "spt_l1":    "SPT (shadow L1)",
+    "spt_mem":   "SPT (shadow memory)",
 }
-DEFENSE_ORDER = ["baseline", "fence", "spt", "spt_none", "spt_fwd", "spt_ideal"]
+DEFENSE_ORDER = ["baseline", "fence", "spt", "spt_none", "spt_fwd", "spt_ideal",
+                 "spt_l1", "spt_mem"]
 
 
 def _gmean(xs):
