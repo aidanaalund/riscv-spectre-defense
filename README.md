@@ -43,7 +43,22 @@ outstanding (Delay-on-Miss + Value Prediction).
 ### Benchmarks
 
 The Spectre PoCs live in `benchmarks/spectre_poc/` and are built by
-`make benchmarks`.
+`make benchmarks`:
+
+- `spectre_v1_rv.c` — Spectre v1 (bounds-check bypass): mistrains a
+  **conditional** branch. `spectre_rand` is its LTAGE-resistant variant.
+- `spectre_v2_rv.c` — Spectre v2 (branch target injection): mistrains an
+  **indirect** branch (`jalr` through a poisoned function pointer) so a gadget
+  runs as the mispredicted call target. Same Flush+Reload channel and output
+  format as v1, so `make poc` scores it the same way. Use the randomized
+  `spectre_v2_rand` build — periodic `spectre_v2` does not reliably mispredict
+  the indirect target in this model (0/8), while `spectre_v2_rand` leaks 8/8.
+  Measured results (`spectre_v2_rand`, BOOM and P870): **baseline 8/8, SPT /
+  DoM / DoM+VP 0/8** (the load-gating defenses block it with no new mechanism),
+  but **lfence 8/8** — `spec.fence` is a v1 barrier and does *not* stop
+  branch-target injection (real v2 software mitigation is retpoline/IBRS, not
+  modeled). v2 adds **no** SPEC runs (security suite only).
+- `cross_core_spectre_v1.c` — 2-core variant (currently backlogged under SE mode).
 
 SPEC CPU2017 is licensed software and is **not** in this repo. Copy each
 benchmark directory from a SPEC install verbatim

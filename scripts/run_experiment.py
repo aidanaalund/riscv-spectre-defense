@@ -76,6 +76,11 @@ POCS = [
     # Randomized run-length + history decorrelation: defeats LTAGE learning
     # the training schedule, so the baseline leak is robust.
     ("spectre_rand",  "spectre_v1_rv_rand", 1, True),
+    # Spectre v2 (branch target injection): mistrains the indirect-branch
+    # predictor so a jalr speculatively runs a gadget. Same Flush+Reload
+    # channel and output contract as v1, so it slots into the security matrix.
+    ("spectre_v2",      "spectre_v2_rv",      1, True),
+    ("spectre_v2_rand", "spectre_v2_rv_rand", 1, True),
     ("spectre_cross", "cross_core_spectre_v1", 2, True),
 ]
 

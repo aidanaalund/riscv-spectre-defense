@@ -26,3 +26,6 @@ benchmarks/bin/
 gem5/build/
 
 work/
+
+# macOS
+.DS_Store

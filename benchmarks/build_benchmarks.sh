@@ -34,6 +34,21 @@ echo "built $OUT/spectre_v1_rv_rand (baseline, randomized run-length)"
 $CC $CFLAGS -DRAND_TRAIN -DUSE_LFENCE spectre_poc/spectre_v1_rv.c -o "$OUT/spectre_v1_rv_rand_lfence"
 echo "built $OUT/spectre_v1_rv_rand_lfence (defense, randomized run-length)"
 
+# Spectre v2 — branch target injection (indirect-branch / jalr mistraining).
+# Same Flush+Reload channel as v1; the leak is reached as the mispredicted
+# TARGET of an indirect call instead of past a failed bounds check. baseline
+# leaks; -DUSE_LFENCE places spec.fence before the indirect call (the software,
+# retpoline/IBRS-style, mitigation). Periodic and randomized training, each
+# crossed with the defense -> 4 Spectre v2 binaries.
+$CC $CFLAGS                          spectre_poc/spectre_v2_rv.c -o "$OUT/spectre_v2_rv"
+echo "built $OUT/spectre_v2_rv (baseline, periodic)"
+$CC $CFLAGS -DUSE_LFENCE             spectre_poc/spectre_v2_rv.c -o "$OUT/spectre_v2_rv_lfence"
+echo "built $OUT/spectre_v2_rv_lfence (defense, periodic)"
+$CC $CFLAGS -DRAND_TRAIN             spectre_poc/spectre_v2_rv.c -o "$OUT/spectre_v2_rv_rand"
+echo "built $OUT/spectre_v2_rv_rand (baseline, randomized run-length)"
+$CC $CFLAGS -DRAND_TRAIN -DUSE_LFENCE spectre_poc/spectre_v2_rv.c -o "$OUT/spectre_v2_rv_rand_lfence"
+echo "built $OUT/spectre_v2_rv_rand_lfence (defense, randomized run-length)"
+
 # Cross-core Spectre v1: victim and attacker pthreads on separate cores,
 # sharing only the L2. -DGEM5_SE skips the affinity syscalls gem5 SE mode does
 # not implement (threads are placed on cores automatically there).
