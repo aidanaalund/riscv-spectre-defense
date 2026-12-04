@@ -15,7 +15,7 @@ Sources:
  - https://carrv.github.io/2020/slides/CARRV2020_slides_15_Zhao.pdf
 """
 
-CLOCK = "1GHz" # This clock was used when authors synthesized on commercial FinFET process (Zhao slides)
+CLOCK = "3GHz" # This clock was used when authors synthesized on commercial FinFET process (Zhao slides)
 
 CORE = dict(
     # Pipeline widths (LargeBoom: 3-wide decode/dispatch)
