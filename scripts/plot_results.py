@@ -454,12 +454,13 @@ def plot_perf(data):
                 bars = ax.bar(x - group_w / 2 + slot * (k + 0.5), vals, slot * 0.86,
                               color=DEFENSE_COLOR[d], label=DEFENSE_LABEL[d],
                               linewidth=0, zorder=2)
-                if gm:   # selective direct labels: the GMean group only
+                if gm:   # selective direct labels: the GMean group only, rotated
+                    # so five adjacent labels never collide.
                     ax.annotate(f"{gm:.2f}", (bars[-1].get_x() + bars[-1].get_width() / 2, gm),
                                 ha="center", va="bottom", fontsize=6.5, color=INK2,
-                                xytext=(0, 2), textcoords="offset points")
+                                rotation=90, xytext=(0, 2), textcoords="offset points")
             ax.axhline(1.0, color=INK2, lw=1, ls=(0, (4, 3)), zorder=1)
-            ax.annotate("baseline = 1.0", (x[-1] + 0.45, 1.0), ha="right", va="bottom",
+            ax.annotate("baseline = 1.0", (x[0] - 0.45, 1.0), ha="left", va="bottom",
                         fontsize=7, color=INK2, xytext=(0, 2), textcoords="offset points")
             _style(ax, "IPC, normalized to baseline")
             ax.set_xticks(x)
@@ -473,6 +474,28 @@ def plot_perf(data):
 
 
 # ---- F2: geomean overhead, BOOM vs P870 ----------------------------------------
+def _spread(vals, gap):
+    """Label positions for points at `vals`: at least `gap` apart, in the same
+    order, and each run of crowded labels centred on its points' mean."""
+    order = sorted(range(len(vals)), key=lambda i: vals[i])
+
+    def extent(c):
+        start = sum(vals[j] for j in c) / len(c) - gap * (len(c) - 1) / 2
+        return start, start + gap * (len(c) - 1)
+
+    clusters = []
+    for i in order:
+        clusters.append([i])
+        while len(clusters) > 1 and extent(clusters[-2])[1] + gap > extent(clusters[-1])[0]:
+            clusters[-2:] = [clusters[-2] + clusters[-1]]
+    out = [0.0] * len(vals)
+    for c in clusters:
+        start = extent(c)[0]
+        for k, j in enumerate(c):
+            out[j] = start + k * gap
+    return out
+
+
 def plot_scaling(data):
     """Slope chart: each defense's geomean slowdown on BOOM and on P870. A line
     that rises means the defense costs more on the bigger window (RQ3)."""
@@ -501,23 +524,28 @@ def plot_scaling(data):
         for d, ys in pts.items():
             ax.plot([0, 1], ys, color=DEFENSE_COLOR[d], lw=2, zorder=2,
                     marker="o", ms=7, mec=SURFACE, mew=2, label=DEFENSE_LABEL[d])
-        # Direct labels on the right, nudged apart so they never collide.
-        order = sorted(pts, key=lambda d: pts[d][1])
+        # Direct labels, spread apart so they never collide. Leaders start at
+        # the label's inner edge (relpos), so one never cuts through another label.
         span = max(max(v) for v in pts.values()) - min(min(v) for v in pts.values()) or 1
-        placed = []
-        for d in order:
-            y = pts[d][1]
-            if placed and y - placed[-1] < 0.07 * span:
-                y = placed[-1] + 0.07 * span
-            placed.append(y)
+        gap = 0.07 * span
+        names = list(pts)
+        right = _spread([pts[d][1] for d in names], gap)
+        for d, y in zip(names, right):
             ax.annotate(f"{DEFENSE_LABEL[d]}  {pts[d][1]:.1f}%", (1, pts[d][1]),
-                        xytext=(1.06, y), textcoords="data", va="center",
+                        xytext=(1.06, y), textcoords="data", ha="left", va="center",
                         fontsize=7.5, color=INK2,
-                        arrowprops=dict(arrowstyle="-", color=GRIDC, lw=0.6))
-        for d in pts:
-            ax.annotate(f"{pts[d][0]:.1f}%", (0, pts[d][0]), xytext=(-8, 0),
-                        textcoords="offset points", ha="right", va="center",
-                        fontsize=7, color=INK2)
+                        arrowprops=dict(arrowstyle="-", color=GRIDC, lw=0.6,
+                                        relpos=(0, 0.5), shrinkA=1, shrinkB=4))
+        # Left: values only (the right side names them); equal values share a label.
+        uniq = {}
+        for d in names:
+            uniq.setdefault(f"{pts[d][0]:.1f}%", pts[d][0])
+        left = _spread(list(uniq.values()), gap)
+        for (txt, v), y in zip(uniq.items(), left):
+            ax.annotate(txt, (0, v), xytext=(-0.06, y), textcoords="data",
+                        ha="right", va="center", fontsize=7, color=INK2,
+                        arrowprops=dict(arrowstyle="-", color=GRIDC, lw=0.6,
+                                        relpos=(1, 0.5), shrinkA=1, shrinkB=4))
         _style(ax, "Geomean slowdown vs. baseline (%)")
         ax.set_xticks([0, 1])
         ax.set_xticklabels([f"{CORE_LABEL[c]}\n" + ("96-entry ROB" if c == "boom"
@@ -660,7 +688,9 @@ def table_cores():
     def note(core, key):
         for line in srcs[core]:
             if _re.match(rf"\s*{_re.escape(key)}\s*=", line) and "#" in line:
-                return line.split("#", 1)[1].strip()
+                # First comment only: a trailing "# TODO ..." is a note to
+                # ourselves, not a source.
+                return line.split("#")[1].strip()
         return ""
 
     def cache(m, lvl):
