@@ -66,14 +66,35 @@ def plot(data):
         lvals = [lc[i]["hits"] for i in range(n)]
         chars = [bc[i]["char"] for i in range(n)]
         w = 0.4
+        xb = x - w/2   # centers of "No defense" bars
+        xl = x + w/2   # centers of "spec.fence" bars
+
         fig, ax = plt.subplots(figsize=(6, 3.2))
-        ax.bar(x - w/2, bvals, w, label=f"baseline ({base.get('bp', 'LTAGE')})", color="#c0392b")
-        ax.bar(x + w/2, lvals, w, label=f"spec.fence ({lf.get('bp', 'LTAGE')})", color="#2980b9")
-        ax.set_xticks(x)
-        ax.set_xticklabels([f"{i}\n'{c}'" for i, c in enumerate(chars)])
-        ax.set_xlabel("recovered byte position (baseline char shown)")
-        ax.set_ylabel("hits on best symbol / REP")
-        ax.set_title(f"Spectre v1: leak (baseline) vs blocked (spec.fence) — {core}")
+        ax.bar(xb, bvals, w, label="No defense", color="#2980b9")
+        ax.bar(xl, lvals, w, label="spec.fence", color="#c0392b")
+
+        # Mark zero-valued bars with an X, lifted slightly off the axis line
+        ymax = max(bvals + lvals) or 1
+        y0 = 0.03 * ymax
+        for xs, vals, color in ((xb, bvals, "#2980b9"), (xl, lvals, "#c0392b")):
+            zx = [xi for xi, v in zip(xs, vals) if v == 0]
+            if zx:
+                ax.scatter(zx, [y0] * len(zx), marker="x", s=40,
+                           color=color, linewidths=1.5, zorder=3, clip_on=False)
+        if ymax == 1 and not any(bvals + lvals):
+            ax.set_ylim(0, 1)  # keep markers visible if everything is zero
+
+        # Major ticks: a tick mark centered under each bar (no labels)
+        ax.set_xticks(np.concatenate([xb, xl]))
+        ax.tick_params(axis="x", which="major", labelbottom=False)
+        # Minor ticks: labels centered under each pair (no tick mark)
+        ax.set_xticks(x, minor=True)
+        ax.set_xticklabels([f"{i}\n'{c}'" for i, c in enumerate(chars)], minor=True)
+        ax.tick_params(axis="x", which="minor", length=0)
+
+        ax.set_xlabel("Recovered byte position")
+        ax.set_ylabel("Hits on best symbol / REP")
+        ax.set_title(f"Leaked Bytes (Spectre v1 PoC) — {core}")
         ax.legend()
         fig.tight_layout()
         out = os.path.join(RESULTS, f"fig_hist_{core}.png")
@@ -307,18 +328,18 @@ BASELINE_COLOR = "#8a8984"
 # normal-vision 23.0. Orange, aqua and magenta are under 3:1 contrast on the
 # surface, so every figure has a table view in results/tables.md.
 DEFENSE_COLOR = {
-    "fence":     "#f47230",
-    "spt_l1":    "#00b894",
-    "dom":       "#257de0",
-    "dom_lvp":   "#ee7fac",
-    "dom_vp100": "#6a4ce2",
+    "fence":     "#b3d4ff",
+    "spt_l1":    "#ff7f0e",
+    "dom":       "#578e9b",
+    "dom_lvp":   "#e60049",
+    "dom_vp100": "#87bc45",
 }
 GRID_DEFENSES = list(DEFENSE_COLOR)          # plotting order (F1, F2, F4)
 DEFENSE_LABEL = {
     "baseline":  "Baseline (no defense)",
     "lfence":    "spec.fence (software)",
     "naive":     "Naive delay (ROB head)",
-    "fence":     "Fence (delay all accesses)",
+    "fence":     "Fence",
     "spt_none":  "SPT, no untaint",
     "spt_fwd":   "SPT, forward untaint",
     "spt":       "SPT, no shadow L1",
@@ -439,7 +460,7 @@ def plot_perf(data):
             loads = [b for b in benches if (core, "baseline", b) in norm]
             if not defs_ or not loads:
                 continue
-            cats = [_short(b) for b in loads] + ["GMean"]
+            cats = [_short(b) for b in loads] + ["GeoMean"]
             x = np.arange(len(cats))
             group_w = 0.8
             slot = group_w / len(defs_)
@@ -454,7 +475,7 @@ def plot_perf(data):
                 bars = ax.bar(x - group_w / 2 + slot * (k + 0.5), vals, slot * 0.86,
                               color=DEFENSE_COLOR[d], label=DEFENSE_LABEL[d],
                               linewidth=0, zorder=2)
-                if gm:   # selective direct labels: the GMean group only, rotated
+                if gm:   # selective direct labels: the GeoMean group only, rotated
                     # so five adjacent labels never collide.
                     ax.annotate(f"{gm:.2f}", (bars[-1].get_x() + bars[-1].get_width() / 2, gm),
                                 ha="center", va="bottom", fontsize=6.5, color=INK2,
@@ -519,7 +540,7 @@ def plot_scaling(data):
                 pts[d] = ys
         if not pts:
             continue
-        fig, ax = plt.subplots(figsize=(4.6, 3.6))
+        fig, ax = plt.subplots(figsize=(4, 6.5))
         fig.patch.set_facecolor(SURFACE)
         for d, ys in pts.items():
             ax.plot([0, 1], ys, color=DEFENSE_COLOR[d], lw=2, zorder=2,
@@ -527,7 +548,7 @@ def plot_scaling(data):
         # Direct labels, spread apart so they never collide. Leaders start at
         # the label's inner edge (relpos), so one never cuts through another label.
         span = max(max(v) for v in pts.values()) - min(min(v) for v in pts.values()) or 1
-        gap = 0.07 * span
+        gap = 0.8 * span
         names = list(pts)
         right = _spread([pts[d][1] for d in names], gap)
         for d, y in zip(names, right):
@@ -550,9 +571,12 @@ def plot_scaling(data):
         ax.set_xticks([0, 1])
         ax.set_xticklabels([f"{CORE_LABEL[c]}\n" + ("96-entry ROB" if c == "boom"
                                                     else "1120 in flight") for c in cores])
-        ax.set_xlim(-0.35, 1.0)
-        ax.set_ylim(bottom=min(0, min(min(v) for v in pts.values())))
-        ax.set_title("Does a bigger window cost more?", fontsize=10, color=INK, pad=8)
+        ax.set_xlim(-0.2, 1.1)
+        all_y = [v for vs in pts.values() for v in vs] + list(right) + list(left)
+        lo = min(0, min(all_y))
+        hi = max(all_y)
+        pad = 0.01 * ((hi - lo) or 1)
+        ax.set_ylim(lo - (pad if lo < 0 else 0), hi + pad)
         _save(fig, f"fig2_scaling_{size}.png")
 
 
@@ -617,7 +641,7 @@ def plot_mechanism(data):
             ax.set_xticklabels([_short(b) for b in benches])
         axes.flat[0].legend(fontsize=7.5, frameon=False, labelcolor=INK2,
                             loc="upper right")
-        fig.suptitle(f"Why the costs differ (SPEC CPU2017, {size} inputs)",
+        fig.suptitle(f"Defense-specific metrics (SPEC CPU2017, {size} inputs)",
                      fontsize=10, color=INK)
         fig.tight_layout()
         _save(fig, f"fig3_mechanism_{size}.png")
@@ -777,7 +801,7 @@ def table_norm(data, size):
             continue
         rows = [[_short(b)] + [f"{norm[(c, d, b)]:.3f}" if (c, d, b) in norm else "-"
                                for d in defs_] for b in benches]
-        rows.append(["GMean"] + [f"{g:.3f}" if (g := _gmean([norm.get((c, d, b))
+        rows.append(["GeoMean"] + [f"{g:.3f}" if (g := _gmean([norm.get((c, d, b))
                                                             for b in benches])) else "-"
                                  for d in defs_])
         out.append(f"**{CORE_LABEL.get(c, c)}**: IPC / baseline IPC\n\n"
