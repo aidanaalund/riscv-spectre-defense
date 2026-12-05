@@ -20,8 +20,10 @@
 SHELL := /bin/bash
 REPO  := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 
-# Docker Desktop's VM here has 8 CPUs / ~9.7 GB; keep JOBS modest or gem5
-# builds and parallel O3 runs will OOM the VM.
+# Parallel gem5 runs are bounded by memory, not CPUs. Measured peak RSS per
+# SPEC run (pilot, 2026-12-04): ~1.3 GiB for the 1 GiB images (mcf, deepsjeng,
+# xz), ~0.7 GiB for the rest. Pick JOBS ~ (Docker memory - 1.5 GiB) / 1.3:
+# 6 for a ~9.7 GB Docker Desktop VM, 8-10 for a ~14.5 GiB one.
 JOBS  ?= 6
 CORES ?= boom p870
 SIZE  ?= test
