@@ -19,6 +19,11 @@ BIN = os.path.join(ROOT, "benchmarks", "bin", "spec")
 WORK = os.path.join(ROOT, "work", "spec")
 GEM5 = os.environ.get("GEM5", os.path.join(ROOT, "gem5", "build", "RISCV", "gem5.opt"))
 ATOMIC = os.path.join(ROOT, "configs", "riscv", "atomic.py")
+# Simulated memory for invocations that don't set "mem". Checkpoints store the
+# memory image, so taking and restoring must agree on the size; it is pinned
+# here (and used by run_experiment.py) instead of following a core config's
+# MEM_SIZE. In SE mode the size does not affect performance.
+CKPT_DEFAULT_MEM = "512MiB"
 SIMPOINT = os.environ.get("SIMPOINT", os.path.join(ROOT, "work", "simpoint", "simpoint"))
 
 CC = os.environ.get("CC", "riscv64-linux-gnu-gcc")
@@ -223,8 +228,7 @@ def invocations(size, benches):
 def atomic_cmd(doc, inv, outdir, extra):
     cmd = [GEM5, "-d", outdir, ATOMIC, "--cmd", os.path.join(ROOT, doc["binary"]),
            "--options", shlex.join(inv["args"]), "--cwd", os.path.join(ROOT, doc["run"])]
-    if doc.get("mem"):
-        cmd += ["--mem-size", doc["mem"]]
+    cmd += ["--mem-size", doc.get("mem") or CKPT_DEFAULT_MEM]
     return cmd + extra
 
 

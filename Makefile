@@ -5,7 +5,9 @@
 #   make benchmarks        cross-compile PoCs + SPEC CPU2017 (if present)
 #   make spec-checkpoints  SPEC: setup -> count/BBV -> SimPoints -> checkpoints
 #   make poc               security check: all defenses vs. the Spectre PoCs
-#   make perf              performance: all defenses x both cores on SPEC
+#   make pilot             SPEC smoke grid: heaviest region x every defense
+#   make grid              performance: the six main defenses x CORES on SPEC
+#   make reindex           rebuild results/results.json from run directories
 #   make plot              figures from results/results.json
 #
 # Common overrides:
@@ -39,7 +41,9 @@ DOCKER ?= 0
 endif
 
 ifeq ($(DOCKER),1)
-RUN := docker run --rm -t -v "$(REPO)":/work/repo -w /work/repo $(DOCKER_IMAGE) bash -lc
+# The image id is recorded in every run's run.json (provenance across hosts).
+IMAGE_ID := $(shell docker image inspect -f '{{.Id}}' $(DOCKER_IMAGE) 2>/dev/null)
+RUN := docker run --rm -t -e IMAGE_ID=$(IMAGE_ID) -e HOST_NAME=$(shell hostname) -v "$(REPO)":/work/repo -w /work/repo $(DOCKER_IMAGE) bash -lc
 GEM5_BIN := /work/repo/gem5/build/RISCV/gem5.opt
 else
 RUN := bash -lc
@@ -122,11 +126,25 @@ poc: ## Security matrix: every defense vs. the Spectre PoCs
 	$(RUN) 'python3 scripts/run_experiment.py --suite poc \
 	        --cores $(CORES) --jobs $(JOBS)'
 
-# Performance: SPEC CPU2017 under every defense, both cores.
-.PHONY: perf
-perf: ## Performance matrix: every defense x core on the SPEC checkpoints
+# Performance: SPEC CPU2017, the six MAIN_DEFENSES, every region. Resumable:
+# re-running skips regions that already finished with the same simulator
+# fingerprint. Split hosts by core (CORES=boom here, CORES=p870 there), rsync
+# results/<core>/ into one tree and `make reindex`.
+.PHONY: grid perf
+grid: ## SPEC grid: MAIN_DEFENSES x CORES x every region (resumable)
 	$(RUN) 'python3 scripts/run_experiment.py --suite spec --size $(SIZE) \
-	        --cores $(CORES) --jobs $(JOBS) $(if $(PREFETCH),--prefetch $(PREFETCH))'
+	        --cores $(CORES) --jobs $(JOBS) $(if $(DEFENSES),--defenses $(DEFENSES)) \
+	        $(if $(PREFETCH),--prefetch $(PREFETCH))'
+perf: grid
+
+.PHONY: pilot
+pilot: ## SPEC pilot: heaviest region per benchmark x every defense x CORES
+	$(RUN) 'python3 scripts/run_experiment.py --suite spec --size $(SIZE) --pilot \
+	        --defenses all --cores $(CORES) --jobs $(JOBS)'
+
+.PHONY: reindex
+reindex: ## Rebuild results/results.json from results/<core>/... run directories
+	$(RUN) 'python3 scripts/run_experiment.py --reindex --size $(SIZE)'
 
 .PHONY: sweep
 sweep: ## Speculation-window sweep (pad N nops; baseline only)
@@ -134,7 +152,7 @@ sweep: ## Speculation-window sweep (pad N nops; baseline only)
 	        --cores $(CORES) --jobs $(JOBS)'
 
 .PHONY: experiment
-experiment: poc perf ## Both matrices (security + performance)
+experiment: poc grid ## Both matrices (security + performance)
 
 .PHONY: plot
 plot: ## Regenerate figures from results/results.json

@@ -65,6 +65,10 @@ CACHE = dict(
     # Not modeled: 16 MB L3
 )
 
+# Simulated memory SIZE: only used for runs from scratch (PoCs). SPEC restores
+# use the size their checkpoints were taken with (scripts/spec.py
+# CKPT_DEFAULT_MEM), whatever this says. In SE mode the size has no effect on
+# performance; DRAM latency/bandwidth do (configs/riscv/se_system.py).
 MEM_SIZE = "512MiB"
 MEM_LATENCY = "50ns"
 # Slides: 16K-entry TAGE, 64-entry RAS, 2.5K-entry indirect pred, 1K-entry

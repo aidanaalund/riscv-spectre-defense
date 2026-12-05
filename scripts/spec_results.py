@@ -59,9 +59,18 @@ def table(agg, defenses):
         lines.append(f"\n=== {core}: baseline IPC and IPC normalized to baseline ===")
         lines.append(f"  {'benchmark':18s} {'base IPC':>9s} " +
                      " ".join(f"{d:>10s}" for d in defs_ if d != "baseline"))
+        partial = []
         for b in benches:
             base = agg.get((core, "baseline", b))
-            cells = [f"{base['ipc']:>9.3f}" if base else f"{'-':>9s}"]
+            if not base:
+                cells = [f"{'-':>9s}"]
+            elif base["complete"]:
+                cells = [f"{base['ipc']:>9.3f}"]
+            else:
+                # Missing regions: this is NOT the benchmark's IPC.
+                cells = [f"{base['ipc']:>8.3f}*"]
+                partial.append(f"{b} baseline (coverage {base['coverage']:.2f}, "
+                               f"{base['regions']} regions)")
             for d in defs_:
                 if d == "baseline":
                     continue
@@ -73,4 +82,14 @@ def table(agg, defenses):
         gm = [gmean([norm.get((core, d, b)) for b in benches]) for d in defs_ if d != "baseline"]
         lines.append(f"  {'GEOMEAN':18s} {'':>9s} " +
                      " ".join(f"{g:>10.3f}" if g else f"{'-':>10s}" for g in gm))
+        for d in defs_:
+            for b in benches:
+                row = agg.get((core, d, b))
+                if d != "baseline" and row and not row["complete"]:
+                    partial.append(f"{b} {d} (coverage {row['coverage']:.2f}, "
+                                   f"{row['regions']} regions)")
+        if partial:
+            lines.append("  * / partial: regions missing (failed or not run); "
+                         "excluded from normalization and GEOMEAN:")
+            lines += [f"      {p}" for p in partial]
     return "\n".join(lines)

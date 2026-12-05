@@ -74,8 +74,16 @@ def base_system(clock, size, mem_mode):
     return system
 
 
+# DRAM: a fixed latency (the core's MEM_LATENCY, 50 ns: SPT's Table 1 uses
+# "50 ns after L2") and a bandwidth cap. ASSUMED 25.6 GB/s, a DDR5-class
+# channel. At the earlier 12.8 GB/s (one DDR3-1600 channel) lbm and deepsjeng
+# already peaked near 8.4 GB/s, so the cap could have hidden part of a
+# defense's cost; at 25.6 GB/s it stays out of the way.
+DRAM_BANDWIDTH = "25.6GB/s"
+
+
 def attach_memory(system, latency):
-    system.mem_ctrl = SimpleMemory(latency=latency, bandwidth="12.8GB/s",
+    system.mem_ctrl = SimpleMemory(latency=latency, bandwidth=DRAM_BANDWIDTH,
                                    range=system.mem_ranges[0])
     system.mem_ctrl.port = system.membus.mem_side_ports
     system.system_port = system.membus.cpu_side_ports

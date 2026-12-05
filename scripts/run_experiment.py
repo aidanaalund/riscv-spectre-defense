@@ -15,24 +15,41 @@ Three suites:
   sweep  Speculation-window probe: the baseline PoC with N nops between the
          bounds check and the gadget load (benchmarks/bin/pad/).
 
-Results accumulate in results/results.json for scripts/plot_results.py.
+Every run writes results/<core>/<defense>/.../ with sim.out, stats.txt and
+run.json (the job, a fingerprint of the simulator sources/configs, the host,
+wall time and peak RSS). results/results.json is an index over those
+directories, rewritten after every finished run, so an interrupted grid loses
+nothing. Re-running the same command skips runs that already finished with the
+same fingerprint (--force re-runs them). --reindex rebuilds the index from the
+run directories alone; that is also how results from several hosts are merged
+(rsync their results/<core>/ trees here, then --reindex).
 
 Usage:
     python3 scripts/run_experiment.py --suite poc  --cores boom p870
-    python3 scripts/run_experiment.py --suite spec --cores boom p870 --jobs 6
+    python3 scripts/run_experiment.py --suite spec --cores boom --jobs 8
+    python3 scripts/run_experiment.py --suite spec --defenses all --pilot
+    python3 scripts/run_experiment.py --reindex
 Env:
-    GEM5   path to gem5.opt (default: the repo build)
+    GEM5      path to gem5.opt (default: the repo build)
+    IMAGE_ID  Docker image id, recorded for provenance (set by the Makefile)
+    HOST_NAME the machine's name, recorded for provenance (set by the Makefile)
 """
 import argparse
 import concurrent.futures as cf
+import datetime
+import hashlib
 import json
 import os
 import re
 import shlex
+import socket
 import subprocess
 import sys
+import threading
+import time
 
 import spec_results
+from spec import CKPT_DEFAULT_MEM
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GEM5 = os.environ.get("GEM5", os.path.join(ROOT, "gem5", "build", "RISCV", "gem5.opt"))
@@ -69,9 +86,15 @@ DEFENSES = {
     "dom_lvp":  (["--defense", "dom", "--vp", "lastvalue"], ""),
 }
 
-# Defenses in the headline comparison (what the report's figures show).
-MAIN_DEFENSES = ["baseline", "fence", "spt"]
-POC_DEFENSES = ["baseline", "lfence", "naive", "fence", "spt", "spt_l1", "dom", "dom_vp100"]
+# Every hardware defense (runs on unmodified binaries).
+ALL_DEFENSES = ["baseline", "naive", "fence",
+                "spt_none", "spt_fwd", "spt", "spt_ideal", "spt_l1", "spt_mem",
+                "dom", "dom_vp50", "dom_vp100", "dom_lvp"]
+# The SPEC grid: one delay-everything defense, SPT as designed (shadow L1), and
+# DoM without, with a buildable, and with a perfect value predictor. The other
+# configurations are ablations/bounds, run in the pilot and the PoC matrix.
+MAIN_DEFENSES = ["baseline", "fence", "spt_l1", "dom", "dom_lvp", "dom_vp100"]
+POC_DEFENSES = ["baseline", "lfence"] + ALL_DEFENSES[1:]
 
 # PoC workloads: (name, binary stem, #cpus, is-poc)
 POCS = [
@@ -80,8 +103,11 @@ POCS = [
     # Randomized run-length + history decorrelation: defeats LTAGE learning
     # the training schedule, so the baseline leak is robust.
     ("spectre_rand",  "spectre_v1_rv_rand", 1, True),
-    ("spectre_cross", "cross_core_spectre_v1", 2, True),
 ]
+# Out of scope for the report (no multicore); runs only with --multicore.
+MULTICORE_POCS = [("spectre_cross", "cross_core_spectre_v1", 2, True)]
+
+SPEC_TIMEOUT = 3 * 3600   # default per-run limit for SPEC regions (seconds)
 
 
 def spec_regions(size):
@@ -104,7 +130,12 @@ def spec_regions(size):
                             weight=r["weight"], start=r["start"],
                             binary=os.path.join(ROOT, inv["binary"]),
                             argv=args_by_k[r["k"]], cwd=os.path.join(ROOT, inv["run"]),
-                            mem=inv.get("mem"), restore=os.path.join(ROOT, r["ckpt"]),
+                            # The checkpoint's memory size, never the core's:
+                            # a restore must use the size the checkpoint was
+                            # taken with (scripts/spec.py), whatever MEM_SIZE
+                            # a core config declares.
+                            mem=inv.get("mem") or CKPT_DEFAULT_MEM,
+                            restore=os.path.join(ROOT, r["ckpt"]),
                             warmup=r.get("warmup", regions["warmup"]),
                             measure=regions["measure"]))
     return out
@@ -119,10 +150,53 @@ def sweep_runs():
     return [(f"pad{n}", os.path.join(d, f"spectre_v1_rv_pad{n}"), n) for n in pads]
 
 
+# ------------------------------------------------------------- provenance --
+def sim_fingerprint():
+    """Identify what determines simulation results: the gem5 sources and the
+    configs, by CONTENT. The tree ids are computed from the working files
+    through a throwaway index, so they equal what a commit of the same files
+    would have: committing does not change the fingerprint, and clones of the
+    same commit on different hosts agree."""
+    import tempfile
+    paths = ["gem5/src", "configs"]
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(os.environ, GIT_INDEX_FILE=os.path.join(tmp, "index"))
+
+        def git(*a, e=None):
+            return subprocess.run(["git", "-C", ROOT, *a], capture_output=True,
+                                  text=True, check=True, env=e).stdout.strip()
+        try:
+            git("read-tree", "HEAD", e=env)
+            git("add", "-A", "--", *paths, e=env)
+            tree = git("write-tree", e=env)
+            ids = git("rev-parse", *(f"{tree}:{p}" for p in paths)).split()
+            head = git("rev-parse", *(f"HEAD:{p}" for p in paths)).split()
+            commit = git("rev-parse", "--short", "HEAD")
+        except (OSError, subprocess.CalledProcessError):
+            return {"id": "unknown", "commit": None, "dirty": True}
+    return {"id": hashlib.sha1(" ".join(ids).encode()).hexdigest()[:12],
+            "commit": commit, "dirty": ids != head,
+            "trees": dict(zip(paths, ids))}
+
+
+def stale_build_warning():
+    """gem5 sources newer than the binary usually mean `make gem5` is due."""
+    if not os.path.exists(GEM5):
+        return None
+    built = os.path.getmtime(GEM5)
+    for dirpath, _, files in os.walk(os.path.join(ROOT, "gem5", "src")):
+        for f in files:
+            if os.path.getmtime(os.path.join(dirpath, f)) > built:
+                return os.path.relpath(os.path.join(dirpath, f), ROOT)
+    return None
+
+
 # ----------------------------------------------------------------- running --
 def run_gem5(outdir, core, defense, binary, argv=(), num_cpus=1, cwd=None,
              max_insts=0, timeout=None, restore=None, warmup=0, measure=0, mem=None,
              prefetch=None):
+    """Run gem5, sim.out <- stdout+stderr. Returns (stdout, stats, meta) where
+    meta has wall time, peak RSS (from wait4, per child) and the exit status."""
     os.makedirs(outdir, exist_ok=True)
     cmd = [GEM5, "-d", outdir, CONFIG, "--core", core, "--cmd", binary]
     cmd += DEFENSES[defense][0]
@@ -140,16 +214,36 @@ def run_gem5(outdir, core, defense, binary, argv=(), num_cpus=1, cwd=None,
         cmd += ["--restore", restore, "--warmup", str(warmup), "--measure", str(measure)]
     elif max_insts:
         cmd += ["--max-insts", str(max_insts)]
-    try:
-        p = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT,
-                           timeout=timeout)
-        stdout = p.stdout + p.stderr
-    except subprocess.TimeoutExpired as e:
-        stdout = "".join(x.decode(errors="replace") if isinstance(x, bytes) else (x or "")
-                         for x in (e.stdout, e.stderr)) + "\nTIMEOUT\n"
-    with open(os.path.join(outdir, "sim.out"), "w") as f:
-        f.write(stdout)
-    return stdout, parse_stats(os.path.join(outdir, "stats.txt"))
+    # A stale stats.txt from an earlier attempt must not be mistaken for this
+    # run's output if this one dies before writing stats.
+    stats_path = os.path.join(outdir, "stats.txt")
+    if os.path.exists(stats_path):
+        os.remove(stats_path)
+    sim_out = os.path.join(outdir, "sim.out")
+    start = time.monotonic()
+    timed_out = False
+    with open(sim_out, "w") as out:
+        p = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, cwd=ROOT)
+        while True:
+            pid, status, ru = os.wait4(p.pid, os.WNOHANG)
+            if pid:
+                break
+            if timeout and time.monotonic() - start > timeout:
+                p.kill()
+                pid, status, ru = os.wait4(p.pid, 0)
+                timed_out = True
+                break
+            time.sleep(1)
+        p.returncode = os.waitstatus_to_exitcode(status)
+    wall = time.monotonic() - start
+    if timed_out:
+        with open(sim_out, "a") as out:
+            out.write(f"\nTIMEOUT after {timeout} s\n")
+    with open(sim_out, errors="replace") as f:
+        stdout = f.read()
+    meta = {"cmd": cmd, "returncode": p.returncode, "timed_out": timed_out,
+            "wall_s": round(wall, 1), "maxrss_kb": ru.ru_maxrss}
+    return stdout, parse_stats(stats_path), meta
 
 
 STAT_KEYS = {
@@ -162,6 +256,7 @@ STAT_KEYS = {
     "l1d_accesses": "dcache.overallAccesses::total",
     "l1dMissRate": "dcache.overallMissRate::total",
     "br_mispred": "commit.branchMispredicts",
+    "loads": "commitStats0.numLoadInsts",
 }
 
 
@@ -224,15 +319,40 @@ def parse_poc(stdout):
 
 
 # -------------------------------------------------------------- job build --
+def expand_defenses(names, suite):
+    """--defenses accepts names plus the aliases 'all' and 'main'."""
+    out = []
+    for n in names:
+        if n == "all":
+            out += (["baseline", "lfence"] + ALL_DEFENSES[1:]
+                    if suite in ("poc", "square") else ALL_DEFENSES)
+        elif n == "main":
+            out += MAIN_DEFENSES
+        else:
+            out.append(n)
+    return list(dict.fromkeys(out))
+
+
+def pilot_regions(regions):
+    """The heaviest-weight region of each benchmark."""
+    best = {}
+    for r in regions:
+        if r["weight"] > best.get(r["bench"], {"weight": -1.0})["weight"]:
+            best[r["bench"]] = r
+    return [best[b] for b in sorted(best)]
+
+
 def build_jobs(args):
     jobs = []
     for core in args.cores:
         if args.suite in ("poc", "square"):
             workloads = ([("square_multiply", "square_multiply", 1, False)]
-                         if args.suite == "square" else POCS)
+                         if args.suite == "square"
+                         else POCS + (MULTICORE_POCS if args.multicore else []))
             defaults = ["baseline", "lfence"] if args.suite == "square" else POC_DEFENSES
             for name, stem, ncpu, is_poc in workloads:
-                for d in args.defenses or defaults:
+                for d in (expand_defenses(args.defenses, args.suite)
+                          if args.defenses else defaults):
                     suffix = DEFENSES[d][1]
                     # The software barrier needs its own binary; skip the
                     # combination when that binary was not built.
@@ -244,8 +364,12 @@ def build_jobs(args):
                                      num_cpus=ncpu, cwd=None, is_poc=is_poc,
                                      max_insts=0, timeout=args.timeout))
         elif args.suite == "spec":
-            for reg in spec_regions(args.size):
-                for d in args.defenses or MAIN_DEFENSES:
+            regions = spec_regions(args.size)
+            if args.pilot:
+                regions = pilot_regions(regions)
+            for reg in regions:
+                for d in (expand_defenses(args.defenses, args.suite)
+                          if args.defenses else MAIN_DEFENSES):
                     if DEFENSES[d][1]:
                         continue
                     jobs.append(dict(kind="spec", core=core, defense=d,
@@ -269,57 +393,178 @@ def core_label(core, prefetch):
     return f"{core}+{prefetch}" if prefetch else core
 
 
-def work(job):
+def job_outdir(job):
     label = core_label(job["core"], job.get("prefetch"))
     if job["kind"] == "spec":
-        outdir = os.path.join(RESULTS, label, job["defense"], f"spec-{job['size']}",
-                              job["bench"], f"r{job['region']}")
-    else:
-        outdir = os.path.join(RESULTS, label, job["defense"], job["name"])
-    stdout, stats = run_gem5(outdir, job["core"], job["defense"], job["binary"],
-                             job["argv"], job["num_cpus"], job["cwd"],
-                             job["max_insts"], job["timeout"], job.get("restore"),
-                             job.get("warmup", 0), job.get("measure", 0), job.get("mem"),
-                             job.get("prefetch"))
+        return os.path.join(RESULTS, label, job["defense"], f"spec-{job['size']}",
+                            job["bench"], f"r{job['region']}")
+    return os.path.join(RESULTS, label, job["defense"], job["name"])
+
+
+def failure_of(job, rec, stdout, meta):
+    """Why this run cannot be used, or None."""
+    if meta.get("timed_out"):
+        return "timeout"
+    if job["kind"] == "spec":
+        if rec["region_ok"]:
+            return None
+        if "REGION incomplete" in stdout or "REGION truncated" in stdout:
+            return "program ended inside the region"
+        if not rec["stats"]["ipc"]:
+            return f"no stats (exit {meta.get('returncode')}; killed? OOM?)"
+        return "region incomplete"
+    if rec["exit"] == "CRASH/NO-EXIT":
+        return f"crashed (exit {meta.get('returncode')})"
+    if job["is_poc"]:
+        return None if rec["poc"].get("accuracy") else "no accuracy line"
     if job["kind"] == "square":
-        stats = parse_stats(os.path.join(outdir, "stats.txt"), first_only=True)
+        return None if "cycles_per_operation" in rec else "square_multiply did not PASS"
+    return None if rec.get("self_test") else "flush+reload channel FAIL"
+
+
+def record_from_dir(job, outdir, meta):
+    """Build the results.json record for a finished run directory."""
+    with open(os.path.join(outdir, "sim.out"), errors="replace") as f:
+        stdout = f.read()
+    stats = parse_stats(os.path.join(outdir, "stats.txt"),
+                        first_only=job["kind"] == "square")
+    label = core_label(job["core"], job.get("prefetch"))
     rec = {"suite": job["kind"], "core": label, "model": job["core"],
            "prefetch": job.get("prefetch") or "default", "defense": job["defense"],
            "workload": job["name"], "binary": os.path.basename(job["binary"]),
-           "num_cpus": job["num_cpus"], "stats": stats}
+           "num_cpus": job["num_cpus"], "stats": stats,
+           "outdir": os.path.relpath(outdir, ROOT),
+           "fingerprint": meta.get("fingerprint", {}).get("id"),
+           "host": meta.get("host"), "wall_s": meta.get("wall_s"),
+           "maxrss_kb": meta.get("maxrss_kb")}
     if "pad" in job:
         rec["pad"] = job["pad"]
     if job["kind"] == "spec":
         rec.update({k: job[k] for k in ("bench", "size", "region", "k", "weight", "start",
                                         "warmup", "measure")})
-        rec["region_ok"] = "REGION complete" in stdout
+        rec["region_ok"] = "REGION complete" in stdout and bool(stats["ipc"])
     m = re.search(r"Exited @ tick \d+: (.*)", stdout)
     rec["exit"] = m.group(1).strip() if m else "CRASH/NO-EXIT"
-
     if job["is_poc"]:
         rec["poc"] = parse_poc(stdout)
-        acc = rec["poc"].get("accuracy")
-        msg = (f"leaked {acc['correct']}/{acc['total']}" if acc
-               else "NO ACCURACY LINE")
     elif job["kind"] == "square":
         m = re.search(r"^operations (\d+)\nresult (\d+)\nPASS$", stdout, re.M)
-        if not m or not stats["numCycles"] or rec["exit"] != "exiting with last active thread context":
-            raise RuntimeError(f"square_multiply failed; inspect {outdir}/sim.out")
-        rec["operations"], rec["result"] = map(int, m.groups())
-        rec["cycles_per_operation"] = stats["numCycles"] / rec["operations"]
-        msg = f"PASS, {rec['cycles_per_operation']:.2f} cycles/op"
-    elif job["kind"] == "spec":
-        s = rec["stats"]
-        msg = f"ipc={s['ipc']:.3f}" if s["ipc"] else "NO STATS"
-        if not rec["region_ok"]:
-            msg += "  !! region incomplete"
-    else:
+        if m and stats["numCycles"] and rec["exit"] == "exiting with last active thread context":
+            rec["operations"], rec["result"] = map(int, m.groups())
+            rec["cycles_per_operation"] = stats["numCycles"] / rec["operations"]
+    elif job["kind"] != "spec":
         rec["self_test"] = ("CHANNEL OK" in stdout)
-        msg = f"channel {'OK' if rec['self_test'] else 'FAIL'}"
-
-    print(f"[{label:5s}] {job['defense']:9s} {job['name']:22s} -> "
-          f"{msg}  [{rec['exit']}]", flush=True)
+    rec["failure"] = failure_of(job, rec, stdout, meta)
     return rec
+
+
+def load_meta(outdir):
+    path = os.path.join(outdir, "run.json")
+    if not os.path.exists(path):
+        return None
+    with open(path) as f:
+        return json.load(f)
+
+
+def describe(rec):
+    if rec["failure"]:
+        return f"!! FAILED: {rec['failure']}"
+    if rec.get("poc"):
+        a = rec["poc"]["accuracy"]
+        return f"leaked {a['correct']}/{a['total']}"
+    if rec["suite"] == "square":
+        return f"PASS, {rec['cycles_per_operation']:.2f} cycles/op"
+    if rec["suite"] == "spec":
+        return f"ipc={rec['stats']['ipc']:.3f}"
+    return "channel OK"
+
+
+class Index:
+    """results.json, rewritten atomically after every run (None = no writes)."""
+
+    def __init__(self, path, write):
+        self.path, self.write, self.lock = path, write, threading.Lock()
+        self.runs = {}
+        if os.path.exists(path):
+            with open(path) as f:
+                for r in json.load(f).get("runs", []):
+                    self.runs[self.key(r)] = r
+
+    @staticmethod
+    def key(r):
+        return (r["core"], r["defense"], r["workload"], r.get("size"))
+
+    def add(self, rec):
+        with self.lock:
+            self.runs[self.key(rec)] = rec
+            if self.write:
+                self.flush()
+
+    def flush(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        tmp = self.path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"gem5": GEM5, "runs": list(self.runs.values())}, f, indent=1)
+        os.replace(tmp, self.path)
+
+
+def work(job, fp, force, index):
+    outdir = job_outdir(job)
+    label = core_label(job["core"], job.get("prefetch"))
+    meta = load_meta(outdir)
+    skipped = False
+    if (not force and meta and meta.get("fingerprint", {}).get("id") == fp["id"]
+            and os.path.exists(os.path.join(outdir, "sim.out"))):
+        rec = record_from_dir(job, outdir, meta)
+        skipped = rec["failure"] is None
+    if not skipped:
+        _, _, meta = run_gem5(outdir, job["core"], job["defense"], job["binary"],
+                              job["argv"], job["num_cpus"], job["cwd"],
+                              job["max_insts"], job["timeout"], job.get("restore"),
+                              job.get("warmup", 0), job.get("measure", 0),
+                              job.get("mem"), job.get("prefetch"))
+        meta.update(job=job, fingerprint=fp,
+                    host=os.environ.get("HOST_NAME") or socket.gethostname(),
+                    image=os.environ.get("IMAGE_ID"),
+                    finished=datetime.datetime.now().isoformat(timespec="seconds"))
+        with open(os.path.join(outdir, "run.json"), "w") as f:
+            json.dump(meta, f, indent=1)
+        rec = record_from_dir(job, outdir, meta)
+    index.add(rec)
+    tag = "skip (done)" if skipped else f"{meta['wall_s']:.0f}s {meta['maxrss_kb'] // 1024}MiB"
+    print(f"[{label:5s}] {job['defense']:9s} {job['name']:22s} -> "
+          f"{describe(rec)}  [{rec['exit']}] {tag}", flush=True)
+    return rec
+
+
+def reindex(allow_mixed):
+    """Rebuild results.json from every run directory under results/."""
+    recs, fps, legacy = [], {}, 0
+    for dirpath, _, files in os.walk(RESULTS):
+        if "sim.out" in files and "run.json" not in files:
+            legacy += 1
+        if "run.json" not in files:
+            continue
+        meta = load_meta(dirpath)
+        rec = record_from_dir(meta["job"], dirpath, meta)
+        recs.append(rec)
+        fpid = rec["fingerprint"]
+        fps.setdefault(fpid, {"n": 0, "hosts": set(),
+                              "commit": meta["fingerprint"].get("commit"),
+                              "dirty": meta["fingerprint"].get("dirty")})
+        fps[fpid]["n"] += 1
+        fps[fpid]["hosts"].add(meta.get("host"))
+    print(f"{len(recs)} runs indexed, {legacy} legacy run dirs without run.json skipped")
+    for fpid, v in fps.items():
+        print(f"  fingerprint {fpid}: {v['n']} runs, commit {v['commit']}"
+              f"{' (dirty)' if v['dirty'] else ''}, hosts {sorted(h or '?' for h in v['hosts'])}")
+    if len(fps) > 1 and not allow_mixed:
+        sys.exit("refusing to index runs from different simulator versions "
+                 "(pass --allow-mixed to override, or re-run the stale ones)")
+    index = Index(os.path.join(RESULTS, "results.json"), write=True)
+    index.runs = {Index.key(r): r for r in recs}
+    index.flush()
+    return recs
 
 
 def summarize(runs):
@@ -347,63 +592,84 @@ def summarize(runs):
             print(f"  {w:24s} " + " ".join(cells))
 
 
+def report_failures(runs):
+    bad = [r for r in runs if r.get("failure")]
+    if not bad:
+        return False
+    print(f"\n=== {len(bad)} FAILED run(s): not counted in any result ===")
+    for r in sorted(bad, key=lambda r: (r["core"], r["defense"], r["workload"])):
+        print(f"  {r['core']:5s} {r['defense']:9s} {r['workload']:22s} {r['failure']}"
+              f"   ({r['outdir']}/sim.out)")
+    return True
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--suite", default="poc", choices=["poc", "spec", "sweep", "square"])
     ap.add_argument("--cores", nargs="+", default=["boom"],
                     choices=["boom", "p870"])
     ap.add_argument("--defenses", nargs="+", default=None,
-                    choices=sorted(DEFENSES),
-                    help="default: baseline/lfence/fence/spt (poc) or "
-                         "baseline/fence/spt (spec)")
+                    choices=sorted(DEFENSES) + ["all", "main"],
+                    help="defense names, or 'all' / 'main' (default: every defense "
+                         "for poc, the six MAIN_DEFENSES for spec)")
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2))
     ap.add_argument("--only", nargs="+", default=None,
                     help="substring filter on workload names")
     ap.add_argument("--size", default="test", choices=["test", "train", "refrate"],
                     help="SPEC input size whose checkpoints to run")
+    ap.add_argument("--pilot", action="store_true",
+                    help="spec: only the heaviest-weight region of each benchmark")
+    ap.add_argument("--multicore", action="store_true",
+                    help="poc: also run the 2-core cross-core PoC")
     ap.add_argument("--timeout", type=int, default=None,
-                    help="per-run wall-clock limit in seconds")
+                    help=f"per-run wall-clock limit in seconds (spec default {SPEC_TIMEOUT})")
     ap.add_argument("--prefetch", default=None,
                     choices=["none", "nextline", "stride", "stride-bop"],
                     help="hardware prefetcher preset; results are stored under the core "
                          "label <core>+<preset> (default: the core's own setting)")
+    ap.add_argument("--force", action="store_true",
+                    help="re-run jobs that already finished with the same fingerprint")
     ap.add_argument("--dry-summary", action="store_true",
                     help="print results but do not update results.json")
+    ap.add_argument("--reindex", action="store_true",
+                    help="rebuild results/results.json from the run directories and exit")
+    ap.add_argument("--allow-mixed", action="store_true",
+                    help="--reindex: accept runs from different simulator fingerprints")
     args = ap.parse_args()
+
+    if args.reindex:
+        recs = reindex(args.allow_mixed)
+        report_failures(recs)
+        print(spec_results.table(spec_results.aggregate(recs, args.size), list(DEFENSES)))
+        return
 
     if not os.path.exists(GEM5):
         sys.exit(f"gem5 not found at {GEM5}; set $GEM5 or run `make gem5`")
+    stale = stale_build_warning()
+    if stale:
+        print(f"WARNING: {stale} is newer than {GEM5}; run `make gem5` first?\n")
+    if args.timeout is None and args.suite == "spec":
+        args.timeout = SPEC_TIMEOUT
     jobs = build_jobs(args)
     if not jobs:
         hint = ("make spec-checkpoints" if args.suite == "spec" else "make benchmarks")
         sys.exit(f"no runs for suite '{args.suite}'. Did you run `{hint}`?")
-    print(f"{len(jobs)} runs, {args.jobs} at a time\n")
+    fp = sim_fingerprint()
+    print(f"{len(jobs)} runs, {args.jobs} at a time; simulator fingerprint {fp['id']} "
+          f"(commit {fp['commit']}{', DIRTY tree' if fp['dirty'] else ''})\n")
 
+    index = Index(os.path.join(RESULTS, "results.json"), write=not args.dry_summary)
     with cf.ThreadPoolExecutor(max_workers=args.jobs) as ex:
-        new = list(ex.map(work, jobs))
+        new = list(ex.map(lambda j: work(j, fp, args.force, index), jobs))
 
     summarize(new)
-    if args.dry_summary:
-        if args.suite == "spec":
-            print(spec_results.table(spec_results.aggregate(new), list(DEFENSES)))
-        return
-
-    path = os.path.join(RESULTS, "results.json")
-    results = {"gem5": GEM5, "runs": []}
-    if os.path.exists(path):
-        with open(path) as f:
-            results["runs"] = json.load(f).get("runs", [])
-    key = lambda r: (r["core"], r["defense"], r["workload"], r.get("size"))
-    fresh = {key(r) for r in new}
-    results["runs"] = [r for r in results["runs"] if key(r) not in fresh] + new
     if args.suite == "spec":
-        agg = spec_results.aggregate(results["runs"], args.size)
-        print(spec_results.table(agg, list(DEFENSES)))
-
-    os.makedirs(RESULTS, exist_ok=True)
-    with open(path, "w") as f:
-        json.dump(results, f, indent=2)
-    print(f"\nWrote {path}")
+        runs = new if args.dry_summary else list(index.runs.values())
+        print(spec_results.table(spec_results.aggregate(runs, args.size), list(DEFENSES)))
+    if not args.dry_summary:
+        print(f"\nWrote {index.path}")
+    if report_failures(new):
+        sys.exit(1)
 
 
 if __name__ == "__main__":
