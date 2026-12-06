@@ -8,6 +8,29 @@ def _per_kilo(stats, key):
     return 1000.0 * n / insts if n is not None and insts else None
 
 
+def _ratio(num, den):
+    def f(stats):
+        n, d = stats.get(num), stats.get(den)
+        return n / d if n is not None and d else None
+    return f
+
+
+def _plain(key):
+    return lambda stats: stats.get(key)
+
+
+# Per-region averages, SimPoint-weighted like everything else.
+RATES = {
+    # Little's law: summed fetch latency / elapsed time = average number of
+    # L1D line fetches outstanding (memory-level parallelism).
+    "mlp": _ratio("l1d_fetch_ticks", "simTicks"),
+    # Average entries in use (instrumented build only, else absent).
+    "rob_occ": _plain("rob_occ"),
+    "lq_occ": _plain("lq_occ"),
+    "sq_occ": _plain("sq_occ"),
+}
+
+
 def aggregate(runs, size=None):
     groups = {}
     for r in runs:
@@ -27,8 +50,16 @@ def aggregate(runs, size=None):
         row = {"ipc": 1.0 / cpi, "regions": len(rs), "coverage": wsum,
                "complete": wsum >= COMPLETE}
         for name, stat in (("l1d_mpki", "l1d_misses"), ("l2_mpki", "l2_misses"),
-                           ("br_mpki", "br_mispred")):
+                           ("br_mpki", "br_mispred"),
+                           # L1D misses split into lines fetched and accesses
+                           # that coalesced onto an in-flight fetch.
+                           ("l1d_fetch_mpki", "l1d_fetches"),
+                           ("l1d_coalesced_mpki", "l1d_coalesced")):
             vals = [(r["weight"], _per_kilo(r["stats"], stat)) for r in rs]
+            if all(v is not None for _, v in vals):
+                row[name] = sum(w * v for w, v in vals) / wsum
+        for name, f in RATES.items():
+            vals = [(r["weight"], f(r["stats"])) for r in rs]
             if all(v is not None for _, v in vals):
                 row[name] = sum(w * v for w, v in vals) / wsum
         out[key] = row

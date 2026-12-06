@@ -40,19 +40,22 @@ def plot(data):
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
+        import numpy as np
     except Exception as e:
         print(f"(matplotlib unavailable: {e}; text summary only)")
         return
 
-    cores = sorted({r["core"] for r in data["runs"]})
-    for core in cores:
-        def pick(defense):
-            cands = [r for r in data["runs"] if r["core"] == core
-                     and r["defense"] == defense and r.get("poc")
-                     and "pad" not in r]
-            return (cands or [None])[0]
-        base = pick("baseline")
-        lf = pick("lfence")
+    def pick(core, defense):
+        cands = [r for r in data["runs"] if r["core"] == core
+                 and r["defense"] == defense and r.get("poc")
+                 and "pad" not in r]
+        return (cands or [None])[0]
+
+    # One panel per core: (core, baseline hits, lfence hits, chars)
+    panels = []
+    for core in sorted({r["core"] for r in data["runs"]}):
+        base = pick(core, "baseline")
+        lf = pick(core, "lfence")
         if not (base and lf and base.get("poc") and lf.get("poc")):
             continue
         bc = base["poc"]["per_char"]
@@ -60,28 +63,35 @@ def plot(data):
         if not bc or not lc:
             continue
         n = min(len(bc), len(lc))
-        import numpy as np
+        panels.append((core,
+                       [bc[i]["hits"] for i in range(n)],
+                       [lc[i]["hits"] for i in range(n)],
+                       [bc[i]["char"] for i in range(n)]))
+    if not panels:
+        return
+
+    w = 0.4
+    all_vals = [v for _, b, l, _ in panels for v in b + l]
+    ymax = max(all_vals) or 1
+    fig, axes = plt.subplots(len(panels), 1, figsize=(6, 3.0 * len(panels) + 1.0),
+                             sharey=True, squeeze=False)
+    for ax, (core, bvals, lvals, chars) in zip(axes[:, 0], panels):
+        n = len(chars)
         x = np.arange(n)
-        bvals = [bc[i]["hits"] for i in range(n)]
-        lvals = [lc[i]["hits"] for i in range(n)]
-        chars = [bc[i]["char"] for i in range(n)]
-        w = 0.4
         xb = x - w/2   # centers of "No defense" bars
         xl = x + w/2   # centers of "spec.fence" bars
 
-        fig, ax = plt.subplots(figsize=(6, 3.2))
         ax.bar(xb, bvals, w, label="No defense", color="#2980b9")
         ax.bar(xl, lvals, w, label="spec.fence", color="#c0392b")
 
         # Mark zero-valued bars with an X, lifted slightly off the axis line
-        ymax = max(bvals + lvals) or 1
         y0 = 0.03 * ymax
         for xs, vals, color in ((xb, bvals, "#2980b9"), (xl, lvals, "#c0392b")):
             zx = [xi for xi, v in zip(xs, vals) if v == 0]
             if zx:
                 ax.scatter(zx, [y0] * len(zx), marker="x", s=40,
                            color=color, linewidths=1.5, zorder=3, clip_on=False)
-        if ymax == 1 and not any(bvals + lvals):
+        if not any(all_vals):
             ax.set_ylim(0, 1)  # keep markers visible if everything is zero
 
         # Major ticks: a tick mark centered under each bar (no labels)
@@ -92,14 +102,21 @@ def plot(data):
         ax.set_xticklabels([f"{i}\n'{c}'" for i, c in enumerate(chars)], minor=True)
         ax.tick_params(axis="x", which="minor", length=0)
 
-        ax.set_xlabel("Recovered byte position")
+        if ax is axes[-1, 0]:
+            ax.set_xlabel("Recovered byte position")
         ax.set_ylabel("Hits on best symbol / REP")
-        ax.set_title(f"Leaked Bytes (Spectre v1 PoC) — {core}")
-        ax.legend()
-        fig.tight_layout()
-        out = os.path.join(RESULTS, f"fig_hist_{core}.png")
-        fig.savefig(out, dpi=150)
-        print(f"wrote {out}")
+        ax.set_title(CORE_LABEL.get(core, core))
+
+    # Single shared legend (identical in every panel)
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="lower center", ncol=2, frameon=False,
+               bbox_to_anchor=(0.5, 0.0))
+    fig.suptitle("Leaked Bytes (Spectre v1 PoC)")
+    fig.tight_layout(rect=(0, 0.03, 1, 1))
+    out = os.path.join(RESULTS, "fig_hist.png")
+    fig.savefig(out, dpi=150)
+    plt.close(fig)
+    print(f"wrote {out}")
 
 
 def plot_byte0_histogram(data):
@@ -350,12 +367,20 @@ DEFENSE_LABEL = {
     "dom_vp50":  "DoM + oracle VP 50%",
     "dom_vp100": "DoM + oracle VP",
     "dom_lvp":   "DoM + last-value VP",
+    "dom_tso":       "Delay-on-Miss, TSO",
+    "dom_lvp_tso":   "DoM + last-value VP, TSO",
+    "dom_vp100_tso": "DoM + oracle VP, TSO",
 }
 # Every defense, in table order (tables show pilot-only defenses too).
 DEFENSE_ORDER = ["baseline", "lfence", "naive", "fence", "spt_none", "spt_fwd",
                  "spt", "spt_ideal", "spt_l1", "spt_mem", "dom", "dom_vp50",
-                 "dom_lvp", "dom_vp100"]
-CORE_LABEL = {"boom": "BOOM", "p870": "P870"}
+                 "dom_lvp", "dom_vp100", "dom_tso", "dom_lvp_tso", "dom_vp100_tso"]
+CORE_LABEL = {"boom": "BOOM", "p870": "P870", "boom_w100": "BOOM",
+              "p870_w25": "P870 window x1/4", "p870_w50": "P870 window x1/2",
+              "p870_w100": "P870", "p870_full": "P870, ROB-filling"}
+# F1-F4 and T3 are about the two stock cores; the window-sweep labels and the
+# warmup-check size have their own figure (F5) and tables.
+MAIN_CORES = ("boom", "p870")
 
 
 def _gmean(xs):
@@ -401,17 +426,22 @@ def _save(fig, name):
 
 
 def _sizes(data):
-    return sorted({r.get("size") for r in data["runs"] if r.get("suite") == "spec"} - {None})
+    """Input sizes with a full grid (not derived sets such as test_w50)."""
+    return sorted({r.get("size") for r in data["runs"] if r.get("suite") == "spec"
+                   and "_w" not in (r.get("size") or "")} - {None})
 
 
 def _short(bench):
     return bench.split(".", 1)[-1].replace("_r", "")
 
 
-def spec_view(data, size):
-    """(agg, norm, cores, benches) for one input size."""
+def spec_view(data, size, cores=MAIN_CORES):
+    """(agg, norm, cores, benches) for one input size, restricted to `cores`
+    (None = every core label present)."""
     import spec_results
     agg = spec_results.aggregate(data["runs"], size)
+    if cores is not None:
+        agg = {k: v for k, v in agg.items() if k[0] in cores}
     norm = spec_results.normalize(agg)
     cores = sorted({k[0] for k in agg})
     benches = sorted({k[2] for k in agg})
@@ -487,8 +517,8 @@ def plot_perf(data):
             ax.set_xticks(x)
             ax.set_xticklabels(cats)
             ax.set_ylim(0, top * 1.12)
-            ax.set_title(f"Cost of each defense on {CORE_LABEL.get(core, core)} "
-                         f"(SPEC CPU2017, {size} inputs)", fontsize=10, color=INK, pad=8)
+            ax.set_title(f"IPC per defense ({CORE_LABEL.get(core, core)})", 
+                            fontsize=10, color=INK, pad=8)
             ax.legend(fontsize=7.5, frameon=False, ncol=min(len(defs_), 3),
                       loc="upper center", bbox_to_anchor=(0.5, -0.12), labelcolor=INK2)
             _save(fig, f"fig1_perf_{core}_{size}.png")
@@ -548,7 +578,7 @@ def plot_scaling(data):
         # Direct labels, spread apart so they never collide. Leaders start at
         # the label's inner edge (relpos), so one never cuts through another label.
         span = max(max(v) for v in pts.values()) - min(min(v) for v in pts.values()) or 1
-        gap = 0.8 * span
+        gap = 0.1 * span
         names = list(pts)
         right = _spread([pts[d][1] for d in names], gap)
         for d, y in zip(names, right):
@@ -569,8 +599,10 @@ def plot_scaling(data):
                                         relpos=(1, 0.5), shrinkA=1, shrinkB=4))
         _style(ax, "Geomean slowdown vs. baseline (%)")
         ax.set_xticks([0, 1])
-        ax.set_xticklabels([f"{CORE_LABEL[c]}\n" + ("96-entry ROB" if c == "boom"
-                                                    else "1120 in flight") for c in cores])
+        # The ROB is not what bounds either window: the load/store queues
+        # fill first (F5), so name both.
+        ax.set_xticklabels([f"{CORE_LABEL[c]}\n" + ("96 ROB, 24 LQ" if c == "boom"
+                                                    else "1120 ROB, 48 LQ") for c in cores])
         ax.set_xlim(-0.2, 1.1)
         all_y = [v for vs in pts.values() for v in vs] + list(right) + list(left)
         lo = min(0, min(all_y))
@@ -641,13 +673,17 @@ def plot_mechanism(data):
             ax.set_xticklabels([_short(b) for b in benches])
         axes.flat[0].legend(fontsize=7.5, frameon=False, labelcolor=INK2,
                             loc="upper right")
-        fig.suptitle(f"Defense-specific metrics (SPEC CPU2017, {size} inputs)",
-                     fontsize=10, color=INK)
+        fig.suptitle(f"Defense-specific metrics", fontsize=10, color=INK)
         fig.tight_layout()
         _save(fig, f"fig3_mechanism_{size}.png")
 
 
-# ---- F4: L1D MPKI per benchmark x defense --------------------------------------
+# ---- F4: L1D lines fetched per benchmark x defense ----------------------------
+# gem5's overallMisses counts every access that misses the tags, including
+# those that coalesce onto a line already being fetched. Coalesced misses cost
+# no traffic and depend on timing (a late access finds the line filled and
+# counts as a hit), so F4 shows lines fetched, with the coalesced ones stacked
+# on top in texture.
 def plot_l1d(data):
     plt, np = _mpl()
     if not plt:
@@ -665,22 +701,271 @@ def plot_l1d(data):
             slot = group_w / len(defs_)
             fig, ax = plt.subplots(figsize=(1.6 + 1.05 * len(loads), 3.4))
             fig.patch.set_facecolor(SURFACE)
+            from matplotlib.patches import Patch
+
+            def val(d, b, k):
+                a = agg.get((core, d, b), {})
+                return a.get(k, float("nan")) if a.get("complete") else float("nan")
             for k, d in enumerate(defs_):
-                ys = [agg[(core, d, b)].get("l1d_mpki", float("nan"))
-                      if agg.get((core, d, b), {}).get("complete") else float("nan")
-                      for b in loads]
-                ax.bar(x - group_w / 2 + slot * (k + 0.5), ys, slot * 0.86,
-                       color=BASELINE_COLOR if d == "baseline" else DEFENSE_COLOR[d],
-                       label=DEFENSE_LABEL[d], linewidth=0, zorder=2)
+                color = BASELINE_COLOR if d == "baseline" else DEFENSE_COLOR[d]
+                xs = x - group_w / 2 + slot * (k + 0.5)
+                fetched = [val(d, b, "l1d_fetch_mpki") for b in loads]
+                coalesced = [val(d, b, "l1d_coalesced_mpki") for b in loads]
+                ax.bar(xs, fetched, slot * 0.86, color=color, label=DEFENSE_LABEL[d],
+                       linewidth=0, zorder=2)
+                ax.bar(xs, coalesced, slot * 0.86, bottom=fetched, color=color, alpha=0.35,
+                       hatch="////", edgecolor=SURFACE, linewidth=0, zorder=2)
             _style(ax, "L1D misses per 1k instructions")
             ax.set_xticks(x)
             ax.set_xticklabels([_short(b) for b in loads])
-            ax.set_title(f"L1D misses by defense on {CORE_LABEL.get(core, core)} "
-                         f"({size} inputs)", fontsize=10, color=INK, pad=8)
-            ax.legend(fontsize=7.5, frameon=False, ncol=3, loc="upper center",
-                      bbox_to_anchor=(0.5, -0.12), labelcolor=INK2)
+            ax.set_title(f"L1D lines fetched (solid) and coalesced misses (hatched), "
+                         f"{CORE_LABEL.get(core, core)}", fontsize=10, color=INK, pad=8)
+            handles, labels = ax.get_legend_handles_labels()
+            handles += [Patch(facecolor=BASELINE_COLOR, linewidth=0),
+                        Patch(facecolor=BASELINE_COLOR, alpha=0.35, hatch="////",
+                              edgecolor=SURFACE, linewidth=0)]
+            labels += ["lines fetched (traffic)", "coalesced onto a fetch in flight"]
+            ax.legend(handles, labels, fontsize=7.5, frameon=False, ncol=4,
+                      loc="upper center", bbox_to_anchor=(0.5, -0.12), labelcolor=INK2)
             _save(fig, f"fig4_l1d_{core}_{size}.png")
 
+
+
+# ---- F5: window sweep (RQ3, causal) ------------------------------------------
+# The P870 with ROB, IQ, LQ/SQ and rename registers scaled together
+# (run_experiment.CORE_VARIANTS), so only the window changes. x = how many
+# instructions are actually in flight on average (baseline), measured.
+SWEEP = [("p870_w25", "1/4"), ("p870_w50", "1/2"), ("p870_w100", "1x"),
+         ("p870_full", "ROB-filling")]
+SWEEP_DEFENSES = ["fence", "spt_l1", "dom"]
+
+
+def sweep_points(data, size):
+    """label -> {rob, lq, mlp, ipc, cost{d: geomean slowdown %}} for every
+    sweep point (and BOOM) whose baseline and defenses are complete."""
+    import spec_results
+    agg = spec_results.aggregate(data["runs"], size)
+    norm = spec_results.normalize(agg)
+    benches = sorted({k[2] for k in agg if k[0] in dict(SWEEP)})
+    out = {}
+    for label in [l for l, _ in SWEEP] + ["boom_w100"]:
+        base = [agg.get((label, "baseline", b)) for b in benches]
+        if not benches or not all(a and a["complete"] and a.get("rob_occ") is not None
+                                  for a in base):
+            continue
+        # BOOM's defense runs are the main grid's (identical build, see
+        # results/fingerprint_equivalence.json); boom_w100 adds occupancy.
+        costs_from = "boom" if label == "boom_w100" else label
+        cost = {}
+        for d in SWEEP_DEFENSES:
+            vals = [norm.get((costs_from, d, b)) for b in benches]
+            if all(vals):
+                cost[d] = 100.0 * (1.0 - _gmean(vals))
+        mean = lambda k: sum(a[k] for a in base) / len(base)
+        out[label] = dict(rob=mean("rob_occ"), lq=mean("lq_occ"), sq=mean("sq_occ"),
+                          mlp=mean("mlp"), ipc=_gmean([a["ipc"] for a in base]), cost=cost)
+    return out
+
+
+def plot_window_sweep(data):
+    plt, np = _mpl()
+    if not plt:
+        return
+    for size in _sizes(data):
+        pts = sweep_points(data, size)
+        sweep = [l for l, _ in SWEEP if l in pts and pts[l]["cost"]]
+        if len(sweep) < 2:
+            continue
+        name = dict(SWEEP)
+        fig, (ax, ax2) = plt.subplots(1, 2, figsize=(10, 3.9))
+        fig.patch.set_facecolor(SURFACE)
+        xs = [pts[l]["rob"] for l in sweep]
+        boom = pts.get("boom_w100")
+        for d in SWEEP_DEFENSES:
+            ys = [pts[l]["cost"].get(d, float("nan")) for l in sweep]
+            ax.plot(xs, ys, color=DEFENSE_COLOR[d], lw=2, marker="o", ms=7, mec=SURFACE,
+                    mew=2, zorder=3, label=DEFENSE_LABEL[d])
+            if boom and d in boom["cost"]:
+                ax.plot([boom["rob"]], [boom["cost"][d]], marker="D", ms=7, mfc=SURFACE,
+                        mec=DEFENSE_COLOR[d], mew=2, ls="none", zorder=4)
+            if d != "fence":
+                share = [100.0 * (1 - pts[l]["cost"][d] / pts[l]["cost"]["fence"])
+                         if pts[l]["cost"].get("fence") and d in pts[l]["cost"] else float("nan")
+                         for l in sweep]
+                ax2.plot(xs, share, color=DEFENSE_COLOR[d], lw=2, marker="o", ms=7,
+                         mec=SURFACE, mew=2, zorder=3, label=DEFENSE_LABEL[d])
+                if boom and d in boom["cost"] and boom["cost"].get("fence"):
+                    ax2.plot([boom["rob"]],
+                             [100.0 * (1 - boom["cost"][d] / boom["cost"]["fence"])],
+                             marker="D", ms=7, mfc=SURFACE, mec=DEFENSE_COLOR[d], mew=2,
+                             ls="none", zorder=4)
+        for a, ylab, title in (
+                (ax, "Geomean slowdown vs. baseline (%)", "Cost of each defense"),
+                (ax2, "Share of fence's cost avoided (%)", "Cost avoided relative to fence")):
+            _style(a, ylab)
+            a.set_xscale("log")
+            ticks = xs + ([boom["rob"]] if boom else [])
+            a.set_xticks(ticks)
+            a.set_xticklabels([f"{name[l]}\n{pts[l]['rob']:.0f}" for l in sweep]
+                              + ([f"BOOM\n{boom['rob']:.0f}"] if boom else []), fontsize=7.5)
+            a.minorticks_off()
+            a.set_xlabel("Average instructions in flight (baseline, log scale)",
+                         fontsize=8, color=INK2)
+            a.set_title(title, fontsize=9.5, color=INK, loc="left")
+            a.set_ylim(bottom=0)
+        ax.legend(fontsize=7.5, frameon=False, labelcolor=INK2, loc="upper left")
+        if boom:
+            ax2.annotate("circles: P870 window sweep; diamonds: BOOM (stock)",
+                         (0.0, -0.32), xycoords="axes fraction", fontsize=7, color=INK2)
+        fig.suptitle("Window sweep on the P870 (window structures scaled together)",
+                     fontsize=10, color=INK)
+        fig.tight_layout()
+        _save(fig, f"fig5_window_{size}.png")
+
+
+def table_window_sweep(data, size):
+    pts = sweep_points(data, size)
+    if not pts:
+        return None
+    name = dict(SWEEP, boom_w100="BOOM (stock)")
+    rows = []
+    for l in [l for l, _ in SWEEP] + ["boom_w100"]:
+        if l not in pts:
+            continue
+        p = pts[l]
+        fence = p["cost"].get("fence")
+        rows.append([name[l], f"{p['rob']:.0f}", f"{p['lq']:.1f}", f"{p['sq']:.1f}",
+                     f"{p['mlp']:.2f}", f"{p['ipc']:.3f}"]
+                    + [f"{p['cost'][d]:.1f}%" if d in p["cost"] else "-" for d in SWEEP_DEFENSES]
+                    + [f"{100 * (1 - p['cost'][d] / fence):.0f}%" if fence and d in p["cost"]
+                       else "-" for d in ("spt_l1", "dom")])
+    return _md(["Window", "Insts in flight", "LQ in use", "SQ in use",
+                "L1D fetches in flight", "Baseline IPC (geomean)"]
+               + [f"{DEFENSE_LABEL[d]} slowdown" for d in SWEEP_DEFENSES]
+               + ["SPT: share of fence cost avoided", "DoM: share of fence cost avoided"], rows)
+
+
+# ---- F6: does TSO make the paper's VP validation cheap? ----------------------
+# VP gain = IPC with value prediction / IPC of DoM without it, under the same
+# memory model. RVWMO = our default (no M-shadow); TSO = with the DoM paper's
+# M-shadow (a load without its data shadows everything younger).
+TSO_PAIRS = [  # (label, vp defense, its DoM, predictor colour, hatched)
+    ("oracle VP, RVWMO", "dom_vp100", "dom", "dom_vp100", False),
+    ("oracle VP, TSO", "dom_vp100_tso", "dom_tso", "dom_vp100", True),
+    ("last-value VP, RVWMO", "dom_lvp", "dom", "dom_lvp", False),
+    ("last-value VP, TSO", "dom_lvp_tso", "dom_tso", "dom_lvp", True),
+]
+
+
+def tso_gains(data, size):
+    agg, norm, cores, benches = spec_view(data, size)
+    out = {}
+    for c in cores:
+        for label, vp, dom, _, _ in TSO_PAIRS:
+            per = {}
+            for b in benches:
+                a, d = agg.get((c, vp, b)), agg.get((c, dom, b))
+                if a and d and a["complete"] and d["complete"]:
+                    per[b] = a["ipc"] / d["ipc"]
+            if len(per) == len(benches):
+                per["GeoMean"] = _gmean(list(per.values()))
+                out[(c, label)] = per
+    return out, cores, benches
+
+
+def plot_tso(data):
+    plt, np = _mpl()
+    if not plt:
+        return
+    for size in _sizes(data):
+        gains, cores, benches = tso_gains(data, size)
+        cores = [c for c in cores if any((c, l) in gains for l, *_ in TSO_PAIRS)]
+        if not cores:
+            continue
+        cats = benches + ["GeoMean"]
+        x = np.arange(len(cats))
+        pairs = [p for p in TSO_PAIRS if any((c, p[0]) in gains for c in cores)]
+        slot = 0.8 / len(pairs)
+        fig, axes = plt.subplots(len(cores), 1, figsize=(9, 2.9 * len(cores) + 0.6),
+                                 sharey=True, squeeze=False)
+        fig.patch.set_facecolor(SURFACE)
+        for ax, c in zip(axes[:, 0], cores):
+            for k, (label, _, _, color, hatched) in enumerate(pairs):
+                per = gains.get((c, label), {})
+                ys = [100.0 * (per[b] - 1) if b in per else float("nan") for b in cats]
+                ax.bar(x - 0.4 + slot * (k + 0.5), ys, slot * 0.86,
+                       color=DEFENSE_COLOR[color], hatch="////" if hatched else None,
+                       edgecolor=SURFACE if hatched else None, linewidth=0, zorder=2,
+                       label=label)
+            ax.axhline(0, color=INK2, lw=1, zorder=1)
+            _style(ax, "IPC gain over DoM (%)")
+            ax.set_xticks(x)
+            ax.set_xticklabels([_short(b) if b != "GeoMean" else b for b in cats])
+            ax.set_title(CORE_LABEL.get(c, c), fontsize=9.5, color=INK, loc="left")
+        axes[-1, 0].legend(fontsize=7.5, frameon=False, ncol=4, loc="upper center",
+                           bbox_to_anchor=(0.5, -0.18), labelcolor=INK2)
+        fig.suptitle("Value prediction's gain over Delay-on-Miss, without (RVWMO) "
+                     "and with (TSO) the M-shadow", fontsize=10, color=INK)
+        fig.tight_layout()
+        _save(fig, f"fig6_tso_{size}.png")
+
+
+def table_tso(data, size):
+    gains, cores, benches = tso_gains(data, size)
+    agg, norm, _, _ = spec_view(data, size)
+    if not gains:
+        return None
+    out = []
+    for c in cores:
+        rows = []
+        for label, *_ in TSO_PAIRS:
+            per = gains.get((c, label))
+            if per:
+                rows.append([f"VP gain: {label}"] + [f"{100 * (per[b] - 1):+.1f}%"
+                                                     for b in benches + ["GeoMean"]])
+        for d in ("dom", "dom_tso"):
+            vals = [norm.get((c, d, b)) for b in benches]
+            if all(vals):
+                rows.append([f"{DEFENSE_LABEL[d]}: IPC / baseline"]
+                            + [f"{v:.3f}" for v in vals] + [f"{_gmean(vals):.3f}"])
+        out.append(f"**{CORE_LABEL.get(c, c)}**\n\n"
+                   + _md(["Measure"] + [_short(b) for b in benches] + ["GeoMean"], rows))
+    return "\n\n".join(out)
+
+
+# ---- Warmup sensitivity (table only) ------------------------------------------
+def table_warmup(data, base_size="test", long_size="test_w50"):
+    """Pilot regions measured after 10M and after 50M warmup instructions:
+    does a longer warmup change baseline IPC or a defense's cost?"""
+    runs = [r for r in data["runs"] if r.get("suite") == "spec" and r.get("region_ok")]
+    long_ = {(r["core"], r["defense"], r["bench"], r["region"]): r
+             for r in runs if r.get("size") == long_size}
+    short = {(r["core"], r["defense"], r["bench"], r["region"]): r
+             for r in runs if r.get("size") == base_size}
+    if not long_:
+        return None
+    defs_ = [d for d in ("fence", "spt_l1", "dom")
+             if any(k[1] == d for k in long_)]
+    rows = []
+    for (c, d, b, reg) in sorted(k for k in long_ if k[1] == "baseline"):
+        s0, l0 = short.get((c, d, b, reg)), long_[(c, d, b, reg)]
+        if not s0:
+            continue
+        row = [f"{_short(b)} r{reg}", CORE_LABEL.get(c, c),
+               f"{s0['warmup'] / 1e6:.0f}M / {l0['warmup'] / 1e6:.0f}M",
+               f"{s0['stats']['ipc']:.3f} / {l0['stats']['ipc']:.3f} "
+               f"({100 * (l0['stats']['ipc'] / s0['stats']['ipc'] - 1):+.1f}%)"]
+        for dd in defs_:
+            sd, ld = short.get((c, dd, b, reg)), long_.get((c, dd, b, reg))
+            if sd and ld:
+                ns = sd["stats"]["ipc"] / s0["stats"]["ipc"]
+                nl = ld["stats"]["ipc"] / l0["stats"]["ipc"]
+                row.append(f"{ns:.3f} / {nl:.3f} ({100 * (nl - ns):+.1f} pt)")
+            else:
+                row.append("-")
+        rows.append(row)
+    return _md(["Region", "Core", "Warmup", "Baseline IPC"]
+               + [f"{DEFENSE_LABEL[d]}: IPC / baseline" for d in defs_], rows)
 
 # ---- T1-T3 and the figures' table views ----------------------------------------
 def _md(headers, rows):
@@ -785,9 +1070,10 @@ def table_characterization(data, size):
             f = lambda k: f"{a[k]:.1f}" if a.get(k) is not None else "-"
             flag = "" if a["complete"] else f" (partial, cov {a['coverage']:.2f})"
             rows.append([_short(b), CORE_LABEL.get(c, c), f"{a['ipc']:.3f}{flag}",
-                         f("l1d_mpki"), f("l2_mpki"), f("br_mpki")])
-    return _md(["Benchmark", "Core", "Baseline IPC", "L1D MPKI", "L2 MPKI",
-                "Branch MPKI"], rows)
+                         f("l1d_mpki"), f("l1d_fetch_mpki"), f("l2_mpki"), f("br_mpki"),
+                         f"{a['mlp']:.2f}" if a.get("mlp") is not None else "-"])
+    return _md(["Benchmark", "Core", "Baseline IPC", "L1D MPKI", "L1D lines fetched /kI",
+                "L2 MPKI", "Branch MPKI", "Avg L1D fetches in flight"], rows)
 
 
 def table_norm(data, size):
@@ -804,6 +1090,10 @@ def table_norm(data, size):
         rows.append(["GeoMean"] + [f"{g:.3f}" if (g := _gmean([norm.get((c, d, b))
                                                             for b in benches])) else "-"
                                  for d in defs_])
+        # mcf alone decides several rankings, so show the geomean without it.
+        rest = [b for b in benches if "mcf" not in b]
+        rows.append(["GeoMean, no mcf"] + [f"{g:.3f}" if (g := _gmean(
+            [norm.get((c, d, b)) for b in rest])) else "-" for d in defs_])
         out.append(f"**{CORE_LABEL.get(c, c)}**: IPC / baseline IPC\n\n"
                    + _md(["Benchmark"] + defs_, rows))
     return "\n\n".join(out)
@@ -829,6 +1119,15 @@ def write_tables(data):
                   + table_characterization(data, size),
                   f"## F1/F2 data: normalized IPC ({size} inputs)\n\n" + table_norm(data, size),
                   f"## F3 data: mechanism ({size} inputs)\n\n" + table_mechanism(data, size)]
+        for title, fn in (("F5 data: window sweep on the P870", table_window_sweep),
+                          ("F6 data: value prediction with and without TSO", table_tso)):
+            t = fn(data, size)
+            if t:
+                parts.append(f"## {title} ({size} inputs)\n\n" + t)
+    t = table_warmup(data)
+    if t:
+        parts.append("## Warmup sensitivity: pilot regions, 10M vs 50M warmup "
+                     "(each cell: 10M / 50M)\n\n" + t)
     out = os.path.join(RESULTS, "tables.md")
     with open(out, "w") as f:
         f.write("\n\n".join(parts) + "\n")
@@ -848,4 +1147,6 @@ if __name__ == "__main__":
     plot_scaling(d)
     plot_mechanism(d)
     plot_l1d(d)
+    plot_window_sweep(d)
+    plot_tso(d)
     write_tables(d)

@@ -84,6 +84,12 @@ DEFENSES = {
     "dom_vp50": (["--defense", "dom", "--vp", "oracle", "--vp-coverage", "0.5"], ""),
     "dom_vp100": (["--defense", "dom", "--vp", "oracle"], ""),
     "dom_lvp":  (["--defense", "dom", "--vp", "lastvalue"], ""),
+    # The same three with the DoM paper's M-shadow (x86-TSO load-load order):
+    # tests whether TSO is what makes the paper's serialized VP validation
+    # cheap. RISC-V (RVWMO) has no M-shadow.
+    "dom_tso":       (["--defense", "dom", "--m-shadows"], ""),
+    "dom_lvp_tso":   (["--defense", "dom", "--vp", "lastvalue", "--m-shadows"], ""),
+    "dom_vp100_tso": (["--defense", "dom", "--vp", "oracle", "--m-shadows"], ""),
 }
 
 # Every hardware defense (runs on unmodified binaries).
@@ -95,6 +101,42 @@ ALL_DEFENSES = ["baseline", "naive", "fence",
 # configurations are ablations/bounds, run in the pilot and the PoC matrix.
 MAIN_DEFENSES = ["baseline", "fence", "spt_l1", "dom", "dom_lvp", "dom_vp100"]
 POC_DEFENSES = ["baseline", "lfence"] + ALL_DEFENSES[1:]
+TSO_DEFENSES = ["dom_tso", "dom_lvp_tso", "dom_vp100_tso"]
+
+# ------------------------------------------------------------------ cores --
+# label -> (core model in configs/common, --set overrides). A label is what
+# results/<label>/ and the record's "core" say; "model" is the config file.
+#
+# The p870_* labels are the window sweep (RQ3): the P870 with every window
+# structure scaled together, so window size is the only thing that changes
+# (widths, caches and memory stay the P870's). Rename registers (physical
+# minus the 32 architectural) scale, not the totals. The ROB alone does not
+# bound the P870's window (its 48-entry LQ/SQ fill first), so p870_full
+# keeps the 1120-entry ROB and grows everything else until the ROB can fill.
+# boom_w100/p870_w100 are the stock cores, re-run on the build that records
+# ROB/LQ/SQ occupancy.
+_P870 = dict(numROBEntries=1120, numIQEntries=176, LQEntries=48, SQEntries=48,
+             renameInt=196, renameFloat=208)
+
+
+def _scaled(f):
+    p = {k: max(1, round(v * f)) for k, v in _P870.items()}
+    return dict(numROBEntries=p["numROBEntries"], numIQEntries=p["numIQEntries"],
+                LQEntries=p["LQEntries"], SQEntries=p["SQEntries"],
+                numPhysIntRegs=32 + p["renameInt"], numPhysFloatRegs=32 + p["renameFloat"])
+
+
+CORE_VARIANTS = {
+    "boom": ("boom", {}),
+    "p870": ("p870", {}),
+    "boom_w100": ("boom", {}),
+    "p870_w25": ("p870", _scaled(0.25)),
+    "p870_w50": ("p870", _scaled(0.5)),
+    "p870_w100": ("p870", {}),
+    "p870_full": ("p870", dict(numROBEntries=1120, numIQEntries=512, LQEntries=512,
+                               SQEntries=384, numPhysIntRegs=1056, numPhysFloatRegs=1056)),
+}
+WINDOW_SWEEP = ["p870_w25", "p870_w50", "p870_w100", "p870_full"]
 
 # PoC workloads: (name, binary stem, #cpus, is-poc)
 POCS = [
@@ -179,6 +221,23 @@ def sim_fingerprint():
             "trees": dict(zip(paths, ids))}
 
 
+EQUIVALENCE = os.path.join(RESULTS, "fingerprint_equivalence.json")
+
+
+def canonical_fingerprints():
+    """fingerprint id -> canonical id. results/fingerprint_equivalence.json
+    lists builds shown to give identical statistics on the same runs (e.g. a
+    build that only added stats or opt-in features), with the evidence. Runs
+    from equivalent builds may be indexed together and are not re-run."""
+    canon = {}
+    if os.path.exists(EQUIVALENCE):
+        with open(EQUIVALENCE) as f:
+            for g in json.load(f)["groups"]:
+                for i in g["ids"]:
+                    canon[i] = g["ids"][0]
+    return canon
+
+
 def stale_build_warning():
     """gem5 sources newer than the binary usually mean `make gem5` is due."""
     if not os.path.exists(GEM5):
@@ -198,7 +257,10 @@ def run_gem5(outdir, core, defense, binary, argv=(), num_cpus=1, cwd=None,
     """Run gem5, sim.out <- stdout+stderr. Returns (stdout, stats, meta) where
     meta has wall time, peak RSS (from wait4, per child) and the exit status."""
     os.makedirs(outdir, exist_ok=True)
-    cmd = [GEM5, "-d", outdir, CONFIG, "--core", core, "--cmd", binary]
+    model, overrides = CORE_VARIANTS[core]
+    cmd = [GEM5, "-d", outdir, CONFIG, "--core", model, "--cmd", binary]
+    for k, v in overrides.items():
+        cmd += ["--set", f"{k}={v}"]
     cmd += DEFENSES[defense][0]
     if prefetch:
         cmd += ["--prefetch", prefetch]
@@ -257,6 +319,23 @@ STAT_KEYS = {
     "l1dMissRate": "dcache.overallMissRate::total",
     "br_mispred": "commit.branchMispredicts",
     "loads": "commitStats0.numLoadInsts",
+    # L1D misses split: lines actually fetched (a new MSHR) vs accesses that
+    # coalesced onto a fetch already in flight. overallMisses counts both.
+    "l1d_fetches": "dcache.demandMshrMisses::total",
+    "l1d_coalesced": "dcache.demandMshrHits::total",
+    # Sum of fetch latencies (ticks): / simTicks = average outstanding L1D
+    # fetches (Little's law), i.e. memory-level parallelism.
+    "l1d_fetch_ticks": "dcache.demandMshrMissLatency::total",
+    # Window use (instrumented build only): average entries in use, and how
+    # often rename stalled on each full structure.
+    "rob_occ": "robOccupancy",
+    "lq_occ": "lqOccupancy",
+    "sq_occ": "sqOccupancy",
+    "rob_full": "rename.ROBFullEvents",
+    "lq_full": "rename.LQFullEvents",
+    "sq_full": "rename.SQFullEvents",
+    "iq_full": "rename.IQFullEvents",
+    "regs_full": "rename.fullRegistersEvents",
 }
 
 
@@ -328,6 +407,8 @@ def expand_defenses(names, suite):
                     if suite in ("poc", "square") else ALL_DEFENSES)
         elif n == "main":
             out += MAIN_DEFENSES
+        elif n == "tso":
+            out += TSO_DEFENSES
         else:
             out.append(n)
     return list(dict.fromkeys(out))
@@ -429,7 +510,7 @@ def record_from_dir(job, outdir, meta):
     stats = parse_stats(os.path.join(outdir, "stats.txt"),
                         first_only=job["kind"] == "square")
     label = core_label(job["core"], job.get("prefetch"))
-    rec = {"suite": job["kind"], "core": label, "model": job["core"],
+    rec = {"suite": job["kind"], "core": label, "model": CORE_VARIANTS[job["core"]][0],
            "prefetch": job.get("prefetch") or "default", "defense": job["defense"],
            "workload": job["name"], "binary": os.path.basename(job["binary"]),
            "num_cpus": job["num_cpus"], "stats": stats,
@@ -513,7 +594,9 @@ def work(job, fp, force, index):
     label = core_label(job["core"], job.get("prefetch"))
     meta = load_meta(outdir)
     skipped = False
-    if (not force and meta and meta.get("fingerprint", {}).get("id") == fp["id"]
+    canon = canonical_fingerprints()
+    same = lambda a, b: canon.get(a, a) == canon.get(b, b)
+    if (not force and meta and same(meta.get("fingerprint", {}).get("id"), fp["id"])
             and os.path.exists(os.path.join(outdir, "sim.out"))):
         rec = record_from_dir(job, outdir, meta)
         skipped = rec["failure"] is None
@@ -558,9 +641,14 @@ def reindex(allow_mixed):
     for fpid, v in fps.items():
         print(f"  fingerprint {fpid}: {v['n']} runs, commit {v['commit']}"
               f"{' (dirty)' if v['dirty'] else ''}, hosts {sorted(h or '?' for h in v['hosts'])}")
-    if len(fps) > 1 and not allow_mixed:
+    canon = canonical_fingerprints()
+    if len({canon.get(f, f) for f in fps}) > 1 and not allow_mixed:
         sys.exit("refusing to index runs from different simulator versions "
-                 "(pass --allow-mixed to override, or re-run the stale ones)")
+                 "(pass --allow-mixed to override, re-run the stale ones, or record "
+                 f"verified-identical builds in {os.path.relpath(EQUIVALENCE, ROOT)})")
+    if len(fps) > 1:
+        print(f"  mixing fingerprints recorded as equivalent in "
+              f"{os.path.relpath(EQUIVALENCE, ROOT)}")
     index = Index(os.path.join(RESULTS, "results.json"), write=True)
     index.runs = {Index.key(r): r for r in recs}
     index.flush()
@@ -607,16 +695,19 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--suite", default="poc", choices=["poc", "spec", "sweep", "square"])
     ap.add_argument("--cores", nargs="+", default=["boom"],
-                    choices=["boom", "p870"])
+                    choices=list(CORE_VARIANTS) + ["sweep"],
+                    help="core labels (CORE_VARIANTS); 'sweep' = the P870 window sweep")
     ap.add_argument("--defenses", nargs="+", default=None,
-                    choices=sorted(DEFENSES) + ["all", "main"],
+                    choices=sorted(DEFENSES) + ["all", "main", "tso"],
                     help="defense names, or 'all' / 'main' (default: every defense "
                          "for poc, the six MAIN_DEFENSES for spec)")
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2))
     ap.add_argument("--only", nargs="+", default=None,
                     help="substring filter on workload names")
-    ap.add_argument("--size", default="test", choices=["test", "train", "refrate"],
-                    help="SPEC input size whose checkpoints to run")
+    ap.add_argument("--size", default="test",
+                    choices=["test", "train", "refrate", "test_w50"],
+                    help="SPEC input size whose checkpoints to run (test_w50: the "
+                         "pilot regions of test with 50M warmup, from `spec.py rewarm`)")
     ap.add_argument("--pilot", action="store_true",
                     help="spec: only the heaviest-weight region of each benchmark")
     ap.add_argument("--multicore", action="store_true",
@@ -636,6 +727,8 @@ def main():
     ap.add_argument("--allow-mixed", action="store_true",
                     help="--reindex: accept runs from different simulator fingerprints")
     args = ap.parse_args()
+    args.cores = list(dict.fromkeys(
+        c for x in args.cores for c in (WINDOW_SWEEP if x == "sweep" else [x])))
 
     if args.reindex:
         recs = reindex(args.allow_mixed)

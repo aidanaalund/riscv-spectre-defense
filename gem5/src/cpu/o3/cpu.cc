@@ -353,7 +353,25 @@ CPU::CPUStats::CPUStats(CPU *cpu)
                "to idling"),
       ADD_STAT(quiesceCycles, statistics::units::Cycle::get(),
                "Total number of cycles that CPU has spent quiesced or waiting "
-               "for an interrupt")
+               "for an interrupt"),
+      ADD_STAT(robOccupancySum, statistics::units::Count::get(),
+               "Sum over cycles of ROB entries in use"),
+      ADD_STAT(lqOccupancySum, statistics::units::Count::get(),
+               "Sum over cycles of load queue entries in use"),
+      ADD_STAT(sqOccupancySum, statistics::units::Count::get(),
+               "Sum over cycles of store queue entries in use"),
+      ADD_STAT(robOccupancy, statistics::units::Rate<
+                    statistics::units::Count, statistics::units::Cycle>::get(),
+               "Average ROB entries in use per cycle",
+               robOccupancySum / cpu->baseStats.numCycles),
+      ADD_STAT(lqOccupancy, statistics::units::Rate<
+                    statistics::units::Count, statistics::units::Cycle>::get(),
+               "Average load queue entries in use per cycle",
+               lqOccupancySum / cpu->baseStats.numCycles),
+      ADD_STAT(sqOccupancy, statistics::units::Rate<
+                    statistics::units::Count, statistics::units::Cycle>::get(),
+               "Average store queue entries in use per cycle",
+               sqOccupancySum / cpu->baseStats.numCycles)
 {
     // Register any of the O3CPU's stats here.
     timesIdled
@@ -375,6 +393,7 @@ CPU::tick()
 
     ++baseStats.numCycles;
     updateCycleCounters(BaseCPU::CPU_STATE_ON);
+    sampleOccupancy(Cycles(1));
 
 //    activity = false;
 
@@ -1358,9 +1377,20 @@ CPU::wakeCPU()
         --cycles;
         cpuStats.idleCycles += cycles;
         baseStats.numCycles += cycles;
+        // Nothing enters or leaves the ROB/LSQ while the CPU sleeps.
+        sampleOccupancy(cycles);
     }
 
     schedule(tickEvent, clockEdge());
+}
+
+void
+CPU::sampleOccupancy(Cycles cycles)
+{
+    const double n = cycles;
+    cpuStats.robOccupancySum += n * rob.countInsts();
+    cpuStats.lqOccupancySum += n * iew.ldstQueue.numLoads();
+    cpuStats.sqOccupancySum += n * iew.ldstQueue.numStores();
 }
 
 void

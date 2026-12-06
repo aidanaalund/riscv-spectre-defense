@@ -22,7 +22,9 @@ cd "$GEM5_DIR"
 rm -f build/RISCV/proto/*.pb.h build/RISCV/proto/*.pb.cc 2>/dev/null || true
 
 echo "-- building gem5.opt"
-scons build/RISCV/gem5.opt -j"$JOBS" --ignore-style
+# --limit-ld-memory-usage (ld --no-keep-memory): linking gem5.opt otherwise
+# peaks above 11 GB, which got Docker Desktop OOM-killed on a 15 GB laptop.
+scons build/RISCV/gem5.opt -j"$JOBS" --ignore-style --limit-ld-memory-usage
 
 echo
 echo "== done: $GEM5_DIR/build/RISCV/gem5.opt =="

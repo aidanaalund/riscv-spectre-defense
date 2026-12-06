@@ -165,6 +165,7 @@ class SPT : public SpecShadowObserver
     const unsigned untaintWidth;
     const bool lazyImplicitFlow;
     const bool paperShadows;
+    const bool mShadows;
     BaseCache *const l1d;
     const Shadow shadow;
 

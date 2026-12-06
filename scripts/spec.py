@@ -546,6 +546,69 @@ def checkpoint(args):
               f"{coverage:.0%} of insts eligible ({where})", flush=True)
 
 
+def rewarm(args):
+    """Checkpoints for EXISTING regions with a longer warmup, in a new size
+    directory (work/spec/<into>/), for a warmup-sensitivity check. The
+    regions, their ids and weights are copied from <size>; only the
+    checkpoint moves earlier. Never touches <size>'s own checkpoints (unlike
+    `checkpoint`, which deletes and retakes them)."""
+    jobs, plan = [], {}
+    for bench, (doc, invs) in counted(args.size, args.bench).items():
+        src = load_json(os.path.join(bench_work(args.size, bench), "regions.json"))
+        regs = src["regions"]
+        if not args.all_regions:
+            regs = [max(regs, key=lambda r: r["weight"])]
+        new_doc = dict(doc, size=args.into)
+        keep = []
+        for r in regs:
+            ck_inst = r["start"] - args.warmup
+            if ck_inst < 1:
+                print(f"skip {bench}.r{r['id']}: starts at {r['start']}, "
+                      f"before {args.warmup} warmup insts")
+                continue
+            keep.append(dict(r, ckpt_inst=ck_inst, warmup=args.warmup))
+        plan[bench] = (new_doc, src, keep)
+        by_k = {}
+        for r in keep:
+            by_k.setdefault(r["k"], set()).add(r["ckpt_inst"])
+        for inv, c in invs:
+            if inv["k"] not in by_k:
+                continue
+            os.makedirs(os.path.join(inv_dir(new_doc, inv), "ckpt"), exist_ok=True)
+            groups, exact = by_base(c, sorted(by_k[inv["k"]]))
+            for t, path in exact.items():
+                for r in keep:
+                    if r["k"] == inv["k"] and r["ckpt_inst"] == t:
+                        r["ckpt"] = path
+            for base, ts in groups.items():
+                jobs.append((new_doc, inv, base, ts))
+
+    with cf.ThreadPoolExecutor(max_workers=args.jobs) as ex:
+        futs = [ex.submit(checkpoint_inv, d, i, b, t, args.timeout) for d, i, b, t in jobs]
+        for fut in cf.as_completed(futs):
+            doc, inv, got = fut.result()
+            for r in plan[doc["bench"]][2]:
+                if r["k"] == inv["k"] and r["ckpt_inst"] in got:
+                    r["ckpt"] = got[r["ckpt_inst"]]
+
+    for bench, (new_doc, src, keep) in plan.items():
+        d = bench_work(args.into, bench)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "invocations.json"), "w") as f:
+            json.dump(new_doc, f, indent=2)
+        out = [{k: r[k] for k in ("id", "k", "start", "ckpt", "warmup", "weight")}
+               for r in keep if r.get("ckpt")]
+        for r in keep:
+            if not r.get("ckpt"):
+                print(f"FAILED {bench}.r{r['id']}: no checkpoint at {r['ckpt_inst']}")
+        with open(os.path.join(d, "regions.json"), "w") as f:
+            json.dump({"method": src.get("method"), "size": args.into, "from": args.size,
+                       "warmup": args.warmup, "measure": src["measure"],
+                       "regions": out}, f, indent=2)
+        print(f"{bench}: {len(out)} region(s) with {args.warmup / 1e6:.0f}M warmup "
+              f"({', '.join('r' + str(r['id']) for r in out)})", flush=True)
+
+
 def progress(log, cpath):
     if not os.path.exists(log) or (os.path.exists(cpath) and
                                    os.path.getmtime(cpath) >= os.path.getmtime(log)):
@@ -617,9 +680,16 @@ def main():
     p.add_argument("--warmup", type=int, default=20_000_000)
     p.add_argument("--measure", type=int, default=100_000_000)
     common(sub.add_parser("status", help="count/checkpoint state per invocation"))
+    p = sub.add_parser("rewarm", help="re-checkpoint existing regions with a longer warmup, "
+                                      "into a new size directory (warmup sensitivity)")
+    common(p)
+    p.add_argument("--into", required=True, help="new size name, e.g. test_w50")
+    p.add_argument("--warmup", type=int, required=True)
+    p.add_argument("--all-regions", action="store_true",
+                   help="every region (default: the heaviest-weight region per benchmark)")
     args = ap.parse_args()
     {"build": build, "setup": setup, "count": count, "simpoint": simpoint,
-     "checkpoint": checkpoint, "status": status}[args.cmd](args)
+     "checkpoint": checkpoint, "status": status, "rewarm": rewarm}[args.cmd](args)
 
 
 if __name__ == "__main__":

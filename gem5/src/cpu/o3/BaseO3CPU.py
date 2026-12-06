@@ -218,6 +218,11 @@ class BaseO3CPU(BaseCPU):
         "Shadow casters for naive/fence/dom: spectre (unresolved branches) "
         "| paper (branches, stores with unknown address, untranslated "
         "memory ops)")
+    specMShadows = Param.Bool(
+        False,
+        "dom only: add the DoM paper's M-shadow (TSO load-load order). A "
+        "load that has not received its data shadows every younger "
+        "instruction. RVWMO has no such shadow; this models x86-TSO.")
     specL1D = Param.BaseCache(
         NULL,
         "This core's L1 data cache: receives delay-on-miss releases (dom) "

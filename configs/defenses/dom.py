@@ -2,6 +2,9 @@ def add_args(ap):
     g = ap.add_argument_group("delay-on-miss (--defense dom)")
     g.add_argument("--shadows", default="spectre", choices=["spectre", "paper"],
                    help="shadow casters for naive/fence/dom")
+    g.add_argument("--m-shadows", action="store_true",
+                   help="add the paper's M-shadow (x86-TSO load-load order): a "
+                        "load without its data shadows all younger insts")
     g.add_argument("--vp", default="none", choices=["none", "oracle", "lastvalue"])
     g.add_argument("--vp-coverage", type=float, default=1.0,
                    help="oracle: fraction of shadowed misses predicted")
@@ -16,6 +19,7 @@ def apply(system, cpus, args):
     for cpu in cpus:
         cpu.specDefense = "dom"
         cpu.specShadows = args.shadows
+        cpu.specMShadows = args.m_shadows
         cpu.specL1D = cpu.dcache
         cpu.vpPredictor = args.vp
         cpu.vpCoverage = args.vp_coverage

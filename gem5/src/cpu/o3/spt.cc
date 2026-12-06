@@ -106,6 +106,7 @@ SPT::SPT(CPU *_cpu, const BaseO3CPUParams &p, unsigned num_phys_regs)
       untaintWidth(p.sptUntaintWidth),
       lazyImplicitFlow(p.sptLazyImplicitFlow),
       paperShadows(parseShadows(p.specShadows)),
+      mShadows(p.specMShadows),
       l1d(p.specL1D),
       shadow(parseShadow(p.sptShadow)),
       vp(parseVp(p.vpPredictor)),
@@ -124,6 +125,7 @@ SPT::SPT(CPU *_cpu, const BaseO3CPUParams &p, unsigned num_phys_regs)
              "unbounded untaint bandwidth)");
     fatal_if(vp != Vp::None && !dom(),
              "vpPredictor requires specDefense=dom");
+    fatal_if(mShadows && !dom(), "specMShadows requires specDefense=dom");
     fatal_if(vp == Vp::LastValue && vpTable.empty(),
              "vpTableEntries must be > 0");
 
@@ -449,6 +451,12 @@ SPT::updateVisibility(ThreadID tid)
                 prev_ok = false;
         }
         if (inst->vpPending())
+            prev_ok = false;
+        // M-shadow (TSO): from rename until its data returns, a load
+        // shadows younger instructions, since an invalidation could still
+        // force them to replay. LSQUnit::writeback() marks a load executed
+        // only when the data arrives; a DoM-held load has not.
+        if (mShadows && inst->isLoad() && !inst->isExecuted())
             prev_ok = false;
 
         if (dom() && inst->specUnsquashable() && inst->domHitPending())

@@ -136,8 +136,28 @@ poc: ## Security matrix: every defense vs. the Spectre PoCs
 grid: ## SPEC grid: MAIN_DEFENSES x CORES x every region (resumable)
 	$(RUN) 'python3 scripts/run_experiment.py --suite spec --size $(SIZE) \
 	        --cores $(CORES) --jobs $(JOBS) $(if $(DEFENSES),--defenses $(DEFENSES)) \
-	        $(if $(PREFETCH),--prefetch $(PREFETCH))'
+	        $(if $(PREFETCH),--prefetch $(PREFETCH)) $(EXTRA)'
 perf: grid
+
+# ---- Causal checks (RQ3 window, TSO, warmup). Resumable like `grid`.
+.PHONY: window-sweep
+window-sweep: ## P870 with window structures scaled (1/4, 1/2, 1x, ROB-filling) x 4 defenses
+	$(RUN) 'python3 scripts/run_experiment.py --suite spec --size $(SIZE) --cores sweep \
+	        --defenses baseline fence spt_l1 dom --jobs $(JOBS) $(EXTRA)'
+	$(RUN) 'python3 scripts/run_experiment.py --suite spec --size $(SIZE) --cores boom_w100 \
+	        --defenses baseline --jobs $(JOBS) $(EXTRA)'
+
+.PHONY: tso
+tso: ## DoM, DoM+LVP, DoM+oracle VP with the x86-TSO M-shadow, on CORES
+	$(RUN) 'python3 scripts/run_experiment.py --suite spec --size $(SIZE) --cores $(CORES) \
+	        --defenses tso --jobs $(JOBS) $(EXTRA)'
+
+.PHONY: warmup-ckpts warmup-check
+warmup-ckpts: ## Re-checkpoint the pilot regions with 50M warmup into work/spec/test_w50
+	$(RUN) 'python3 scripts/spec.py rewarm --size test --into test_w50 --warmup 50000000 --jobs $(JOBS)'
+warmup-check: ## Pilot regions at 50M warmup x grid defenses x CORES (compare with SIZE=test)
+	$(RUN) 'python3 scripts/run_experiment.py --suite spec --size test_w50 --cores $(CORES) \
+	        --defenses baseline fence spt_l1 dom --jobs $(JOBS) $(EXTRA)'
 
 .PHONY: pilot
 pilot: ## SPEC pilot: heaviest region per benchmark x every defense x CORES

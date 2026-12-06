@@ -627,7 +627,18 @@ class CPU : public BaseCPU
         /** Stat for total number of cycles the CPU spends descheduled due to a
          * quiesce operation or waiting for an interrupt. */
         statistics::Scalar quiesceCycles;
+        /** spectre-defense: per-cycle sums of ROB/LQ/SQ occupancy
+         *  (idle cycles included), and their averages. */
+        statistics::Scalar robOccupancySum;
+        statistics::Scalar lqOccupancySum;
+        statistics::Scalar sqOccupancySum;
+        statistics::Formula robOccupancy;
+        statistics::Formula lqOccupancy;
+        statistics::Formula sqOccupancy;
     } cpuStats;
+
+    /** Add `cycles` cycles of the current ROB/LQ/SQ occupancy. */
+    void sampleOccupancy(Cycles cycles);
 
   public:
     // hardware transactional memory
