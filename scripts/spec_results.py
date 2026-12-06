@@ -28,6 +28,11 @@ RATES = {
     "rob_occ": _plain("rob_occ"),
     "lq_occ": _plain("lq_occ"),
     "sq_occ": _plain("sq_occ"),
+    # Rename stalls on a full ROB per 100 cycles. gem5 omits this stat when it
+    # is zero, so a missing value counts as 0 on builds that record occupancy.
+    "rob_full_pc": lambda s: (100.0 * (s.get("rob_full") or 0.0) / s["numCycles"]
+                              if s.get("rob_occ") is not None and s.get("numCycles")
+                              else None),
 }
 
 

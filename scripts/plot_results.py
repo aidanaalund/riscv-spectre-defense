@@ -345,7 +345,6 @@ BASELINE_COLOR = "#8a8984"
 # normal-vision 23.0. Orange, aqua and magenta are under 3:1 contrast on the
 # surface, so every figure has a table view in results/tables.md.
 DEFENSE_COLOR = {
-    "fence":     "#b3d4ff",
     "spt_l1":    "#ff7f0e",
     "dom":       "#578e9b",
     "dom_lvp":   "#e60049",
@@ -375,9 +374,11 @@ DEFENSE_LABEL = {
 DEFENSE_ORDER = ["baseline", "lfence", "naive", "fence", "spt_none", "spt_fwd",
                  "spt", "spt_ideal", "spt_l1", "spt_mem", "dom", "dom_vp50",
                  "dom_lvp", "dom_vp100", "dom_tso", "dom_lvp_tso", "dom_vp100_tso"]
-CORE_LABEL = {"boom": "BOOM", "p870": "P870", "boom_w100": "BOOM",
+CORE_LABEL = {"boom": "Small", "p870": "Large", "boom_w100": "Small",
               "p870_w25": "P870 window x1/4", "p870_w50": "P870 window x1/2",
-              "p870_w100": "P870", "p870_full": "P870, ROB-filling"}
+              "p870_w100": "P870", "p870_full": "P870, LSQ/regs unbounded",
+              "p870_rob128": "P870, ROB 128", "p870_rob256": "P870, ROB 256",
+              "p870_rob512": "P870, ROB 512"}
 # F1-F4 and T3 are about the two stock cores; the window-sweep labels and the
 # warmup-check size have their own figure (F5) and tables.
 MAIN_CORES = ("boom", "p870")
@@ -597,7 +598,7 @@ def plot_scaling(data):
                         ha="right", va="center", fontsize=7, color=INK2,
                         arrowprops=dict(arrowstyle="-", color=GRIDC, lw=0.6,
                                         relpos=(1, 0.5), shrinkA=1, shrinkB=4))
-        _style(ax, "Geomean slowdown vs. baseline (%)")
+        _style(ax, "Geomean IPC vs. baseline (%)")
         ax.set_xticks([0, 1])
         # The ROB is not what bounds either window: the load/store queues
         # fill first (F5), so name both.
@@ -736,120 +737,119 @@ def plot_l1d(data):
 # (run_experiment.CORE_VARIANTS), so only the window changes. x = how many
 # instructions are actually in flight on average (baseline), measured.
 SWEEP = [("p870_w25", "1/4"), ("p870_w50", "1/2"), ("p870_w100", "1x"),
-         ("p870_full", "ROB-filling")]
-SWEEP_DEFENSES = ["fence", "spt_l1", "dom"]
+         ("p870_full", "LSQ/regs\nunbounded")]
+SWEEP_DEFENSES = ["spt_l1", "dom"]
 
 
-def sweep_points(data, size):
-    """label -> {rob, lq, mlp, ipc, cost{d: geomean slowdown %}} for every
-    sweep point (and BOOM) whose baseline and defenses are complete."""
+def sweep_points(data, size, sweep=SWEEP):
+    """label -> {rob, lq, sq, mlp, ipc, rob_full, cost{d: geomean slowdown %}}
+    for every point of `sweep` whose baseline and defenses are complete."""
     import spec_results
     agg = spec_results.aggregate(data["runs"], size)
     norm = spec_results.normalize(agg)
-    benches = sorted({k[2] for k in agg if k[0] in dict(SWEEP)})
+    benches = sorted({k[2] for k in agg if k[0] in dict(sweep)})
     out = {}
-    for label in [l for l, _ in SWEEP] + ["boom_w100"]:
+    for label, _ in sweep:
         base = [agg.get((label, "baseline", b)) for b in benches]
         if not benches or not all(a and a["complete"] and a.get("rob_occ") is not None
                                   for a in base):
             continue
-        # The stock cores' defense runs are the main grid's (identical
-        # simulation, results/fingerprint_equivalence.json); the *_w100 runs
-        # add occupancy.
-        costs_from = {"boom_w100": "boom", "p870_w100": "p870"}.get(label, label)
+        # The stock P870's defense runs are the main grid's (identical
+        # simulation, results/fingerprint_equivalence.json); p870_w100 adds
+        # occupancy.
+        costs_from = {"p870_w100": "p870"}.get(label, label)
         cost = {}
         for d in SWEEP_DEFENSES:
             vals = [norm.get((costs_from, d, b)) for b in benches]
             if all(vals):
                 cost[d] = 100.0 * (1.0 - _gmean(vals))
-        mean = lambda k: sum(a[k] for a in base) / len(base)
+        mean = lambda k: sum(a.get(k) or 0.0 for a in base) / len(base)
         out[label] = dict(rob=mean("rob_occ"), lq=mean("lq_occ"), sq=mean("sq_occ"),
-                          mlp=mean("mlp"), ipc=_gmean([a["ipc"] for a in base]), cost=cost)
+                          mlp=mean("mlp"), rob_full=mean("rob_full_pc"),
+                          ipc=_gmean([a["ipc"] for a in base]), cost=cost)
     return out
 
 
-def plot_window_sweep(data):
+def _plot_sweep(data, sweep, title, fname, xlabel):
+    """One panel: geomean slowdown of each defense against the measured
+    baseline instructions in flight (log x), one tick per sweep point."""
     plt, np = _mpl()
     if not plt:
         return
     for size in _sizes(data):
-        pts = sweep_points(data, size)
-        sweep = [l for l, _ in SWEEP if l in pts and pts[l]["cost"]]
-        if len(sweep) < 2:
+        pts = sweep_points(data, size, sweep)
+        labels = [l for l, _ in sweep if l in pts and pts[l]["cost"]]
+        if len(labels) < 2:
             continue
-        name = dict(SWEEP)
-        fig, (ax, ax2) = plt.subplots(1, 2, figsize=(10, 3.9))
+        name = dict(sweep)
+        fig, ax = plt.subplots(figsize=(6.4, 3.9))
         fig.patch.set_facecolor(SURFACE)
-        xs = [pts[l]["rob"] for l in sweep]
-        boom = pts.get("boom_w100")
+        xs = [pts[l]["rob"] for l in labels]
         for d in SWEEP_DEFENSES:
-            ys = [pts[l]["cost"].get(d, float("nan")) for l in sweep]
+            ys = [pts[l]["cost"].get(d, float("nan")) for l in labels]
             ax.plot(xs, ys, color=DEFENSE_COLOR[d], lw=2, marker="o", ms=7, mec=SURFACE,
                     mew=2, zorder=3, label=DEFENSE_LABEL[d])
-            if boom and d in boom["cost"]:
-                ax.plot([boom["rob"]], [boom["cost"][d]], marker="D", ms=7, mfc=SURFACE,
-                        mec=DEFENSE_COLOR[d], mew=2, ls="none", zorder=4)
-            if d != "fence":
-                share = [100.0 * (1 - pts[l]["cost"][d] / pts[l]["cost"]["fence"])
-                         if pts[l]["cost"].get("fence") and d in pts[l]["cost"] else float("nan")
-                         for l in sweep]
-                ax2.plot(xs, share, color=DEFENSE_COLOR[d], lw=2, marker="o", ms=7,
-                         mec=SURFACE, mew=2, zorder=3, label=DEFENSE_LABEL[d])
-                if boom and d in boom["cost"] and boom["cost"].get("fence"):
-                    ax2.plot([boom["rob"]],
-                             [100.0 * (1 - boom["cost"][d] / boom["cost"]["fence"])],
-                             marker="D", ms=7, mfc=SURFACE, mec=DEFENSE_COLOR[d], mew=2,
-                             ls="none", zorder=4)
-        for a, ylab, title in (
-                (ax, "Geomean slowdown vs. baseline (%)", "Cost of each defense"),
-                (ax2, "Share of fence's cost avoided (%)", "Cost avoided relative to fence")):
-            _style(a, ylab)
-            a.set_xscale("log")
-            ticks = xs + ([boom["rob"]] if boom else [])
-            a.set_xticks(ticks)
-            a.set_xticklabels([f"{name[l]}\n{pts[l]['rob']:.0f}" for l in sweep]
-                              + ([f"BOOM\n{boom['rob']:.0f}"] if boom else []), fontsize=7.5)
-            a.minorticks_off()
-            a.set_xlabel("Average instructions in flight (baseline, log scale)",
-                         fontsize=8, color=INK2)
-            a.set_title(title, fontsize=9.5, color=INK, loc="left")
-            a.set_ylim(bottom=0)
+        _style(ax, "Geomean slowdown vs. baseline (%)")
+        ax.set_xscale("log")
+        ax.set_xticks(xs)
+        ax.set_xticklabels([f"{name[l]}\n{pts[l]['rob']:.0f}" for l in labels], fontsize=7.5)
+        ax.minorticks_off()
+        ax.set_xlabel(xlabel, fontsize=8, color=INK2)
+        ax.set_ylim(bottom=0)
         ax.legend(fontsize=7.5, frameon=False, labelcolor=INK2, loc="upper left")
-        if boom:
-            ax2.annotate("circles: P870 window sweep; diamonds: BOOM (stock)",
-                         (0.0, -0.32), xycoords="axes fraction", fontsize=7, color=INK2)
-        fig.suptitle("Window sweep on the P870 (window structures scaled together)",
-                     fontsize=10, color=INK)
+        ax.set_title(title, fontsize=10, color=INK, loc="left")
         fig.tight_layout()
-        _save(fig, f"fig5_window_{size}.png")
+        _save(fig, f"{fname}_{size}.png")
 
 
-def table_window_sweep(data, size):
-    pts = sweep_points(data, size)
+def plot_window_sweep(data):
+    _plot_sweep(data, SWEEP, "Window sweep on the P870 (window structures scaled together)",
+                "fig5_window", "Average instructions in flight (baseline, log scale)")
+
+
+def _table_sweep(data, size, sweep, first_col):
+    pts = sweep_points(data, size, sweep)
     if not pts:
         return None
-    name = dict(SWEEP, boom_w100="BOOM (stock)")
+    name = {l: n.replace("\n", " ") for l, n in sweep}
     rows = []
-    for l in [l for l, _ in SWEEP] + ["boom_w100"]:
+    for l, _ in sweep:
         if l not in pts:
             continue
         p = pts[l]
-        fence = p["cost"].get("fence")
-        rows.append([name[l], f"{p['rob']:.0f}", f"{p['lq']:.1f}", f"{p['sq']:.1f}",
-                     f"{p['mlp']:.2f}", f"{p['ipc']:.3f}"]
-                    + [f"{p['cost'][d]:.1f}%" if d in p["cost"] else "-" for d in SWEEP_DEFENSES]
-                    + [f"{100 * (1 - p['cost'][d] / fence):.0f}%" if fence and d in p["cost"]
-                       else "-" for d in ("spt_l1", "dom")])
-    return _md(["Window", "Insts in flight", "LQ in use", "SQ in use",
-                "L1D fetches in flight", "Baseline IPC (geomean)"]
-               + [f"{DEFENSE_LABEL[d]} slowdown" for d in SWEEP_DEFENSES]
-               + ["SPT: share of fence cost avoided", "DoM: share of fence cost avoided"], rows)
+        rows.append([name[l], f"{p['rob']:.0f}", f"{p['rob_full']:.1f}", f"{p['lq']:.1f}",
+                     f"{p['sq']:.1f}", f"{p['mlp']:.2f}", f"{p['ipc']:.3f}"]
+                    + [f"{p['cost'][d]:.1f}%" if d in p["cost"] else "-" for d in SWEEP_DEFENSES])
+    return _md([first_col, "Insts in flight", "ROB-full stalls /100 cyc", "LQ in use",
+                "SQ in use", "L1D fetches in flight", "Baseline IPC (geomean)"]
+               + [f"{DEFENSE_LABEL[d]} slowdown" for d in SWEEP_DEFENSES], rows)
+
+
+def table_window_sweep(data, size):
+    return _table_sweep(data, size, SWEEP, "Window")
+
+
+# ---- F7: ROB-only sweep --------------------------------------------------------
+# p870_full's LSQ, IQ and registers (large enough not to bind) with only the
+# ROB shrunk, so that the ROB is the structure that limits the window.
+ROB_SWEEP = [("p870_rob128", "ROB 128"), ("p870_rob256", "ROB 256"),
+             ("p870_rob512", "ROB 512"), ("p870_full", "ROB 1120")]
+
+
+def plot_rob_sweep(data):
+    _plot_sweep(data, ROB_SWEEP, "ROB-only sweep on the P870 (LSQ, IQ, registers unbounded)",
+                "fig7_rob", "Average instructions in flight (baseline, log scale)")
+
+
+def table_rob_sweep(data, size):
+    return _table_sweep(data, size, ROB_SWEEP, "ROB size")
 
 
 # ---- F6: does TSO make the paper's VP validation cheap? ----------------------
 # VP gain = IPC with value prediction / IPC of DoM without it, under the same
 # memory model. RVWMO = our default (no M-shadow); TSO = with the DoM paper's
 # M-shadow (a load without its data shadows everything younger).
+TSO_CORES = ("p870",)
 TSO_PAIRS = [  # (label, vp defense, its DoM, predictor colour, hatched)
     ("oracle VP, RVWMO", "dom_vp100", "dom", "dom_vp100", False),
     ("oracle VP, TSO", "dom_vp100_tso", "dom_tso", "dom_vp100", True),
@@ -859,7 +859,7 @@ TSO_PAIRS = [  # (label, vp defense, its DoM, predictor colour, hatched)
 
 
 def tso_gains(data, size):
-    agg, norm, cores, benches = spec_view(data, size)
+    agg, norm, cores, benches = spec_view(data, size, TSO_CORES)
     out = {}
     for c in cores:
         for label, vp, dom, _, _ in TSO_PAIRS:
@@ -902,18 +902,19 @@ def plot_tso(data):
             _style(ax, "IPC gain over DoM (%)")
             ax.set_xticks(x)
             ax.set_xticklabels([_short(b) if b != "GeoMean" else b for b in cats])
-            ax.set_title(CORE_LABEL.get(c, c), fontsize=9.5, color=INK, loc="left")
+            if len(cores) > 1:
+                ax.set_title(CORE_LABEL.get(c, c), fontsize=9.5, color=INK, loc="left")
         axes[-1, 0].legend(fontsize=7.5, frameon=False, ncol=4, loc="upper center",
                            bbox_to_anchor=(0.5, -0.18), labelcolor=INK2)
-        fig.suptitle("Value prediction's gain over Delay-on-Miss, without (RVWMO) "
-                     "and with (TSO) the M-shadow", fontsize=10, color=INK)
+        fig.suptitle("Value prediction % IPC gain over Delay-on-Miss"
+                     + ", RVWMO vs TSO (Large core)", fontsize=10, color=INK)
         fig.tight_layout()
         _save(fig, f"fig6_tso_{size}.png")
 
 
 def table_tso(data, size):
     gains, cores, benches = tso_gains(data, size)
-    agg, norm, _, _ = spec_view(data, size)
+    agg, norm, _, _ = spec_view(data, size, TSO_CORES)
     if not gains:
         return None
     out = []
@@ -929,8 +930,7 @@ def table_tso(data, size):
             if all(vals):
                 rows.append([f"{DEFENSE_LABEL[d]}: IPC / baseline"]
                             + [f"{v:.3f}" for v in vals] + [f"{_gmean(vals):.3f}"])
-        out.append(f"**{CORE_LABEL.get(c, c)}**\n\n"
-                   + _md(["Measure"] + [_short(b) for b in benches] + ["GeoMean"], rows))
+        out.append(_md(["Measure"] + [_short(b) for b in benches] + ["GeoMean"], rows))
     return "\n\n".join(out)
 
 
@@ -1121,7 +1121,8 @@ def write_tables(data):
                   f"## F1/F2 data: normalized IPC ({size} inputs)\n\n" + table_norm(data, size),
                   f"## F3 data: mechanism ({size} inputs)\n\n" + table_mechanism(data, size)]
         for title, fn in (("F5 data: window sweep on the P870", table_window_sweep),
-                          ("F6 data: value prediction with and without TSO", table_tso)):
+                          ("F6 data: value prediction with and without TSO, P870", table_tso),
+                          ("F7 data: ROB-only sweep on the P870", table_rob_sweep)):
             t = fn(data, size)
             if t:
                 parts.append(f"## {title} ({size} inputs)\n\n" + t)
@@ -1150,4 +1151,5 @@ if __name__ == "__main__":
     plot_l1d(d)
     plot_window_sweep(d)
     plot_tso(d)
+    plot_rob_sweep(d)
     write_tables(d)

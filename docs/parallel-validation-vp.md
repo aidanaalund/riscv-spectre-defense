@@ -241,5 +241,66 @@ pilot-region sweeps of K well under an hour.
 
 ## 8. Measured evidence (TSO runs)
 
-To be filled in from `make tso` (results/tables.md, "F6 data"):
-does VP gain over DoM under TSO, where it loses under RVWMO?
+From `make tso` (all 57 test regions × both cores, 0 failures;
+`results/tables.md`, "F6 data" and F1/F2; figure `results/fig6_tso_test.png`).
+The TSO runs use the same build, checkpoints and VP configuration as the main
+grid. The only difference is `--m-shadows`.
+
+**VP's gain over DoM flips sign when the M-shadow is added.**
+
+| IPC gain over DoM, SPEC test geomean | BOOM, RVWMO | BOOM, TSO | P870, RVWMO | P870, TSO |
+|---|---|---|---|---|
+| oracle VP | −1.2% | **+6.2%** | −0.4% | **+6.9%** |
+| last-value VP | 0.0% | +1.2% | −0.5% | +1.4% |
+
+Per benchmark, oracle VP:
+
+| Core | Model | mcf | namd | lbm | deepsjeng | leela | xz |
+|---|---|---|---|---|---|---|---|
+| BOOM | RVWMO | −8.1% | −2.8% | −1.6% | +0.5% | +3.8% | +1.6% |
+| BOOM | TSO | +5.3% | +11.4% | +9.1% | +0.8% | +6.9% | +3.8% |
+| P870 | RVWMO | +2.4% | −4.3% | −4.8% | +1.2% | −0.3% | +3.5% |
+| P870 | TSO | +9.8% | +10.6% | +9.6% | +1.4% | +3.2% | +7.0% |
+
+- Under TSO, oracle VP helps on every benchmark and both cores. The losses
+  under RVWMO (BOOM mcf, namd, lbm; P870 namd, lbm) all become gains of
+  5–11%. The benchmarks with the most outstanding misses are the ones where
+  the M-shadow hides VP's serialization.
+- Last-value VP gains appreciably only on lbm, where its coverage is high
+  (§F3: ~79 predicted misses/kI). It goes from −0.9% / −4.0% under RVWMO to
+  +5.5% / +6.4% under TSO.
+- deepsjeng barely moves under either model: it has few shadowed misses
+  (0.7–0.8/kI), so neither shadow binds.
+
+**The M-shadow is the cost that VP recovers under TSO.** Plain DoM gets
+7 points (BOOM) and 6.5 points (P870) more expensive with the M-shadow:
+
+| IPC / baseline, geomean | DoM | DoM + oracle VP | DoM + last-value VP |
+|---|---|---|---|
+| BOOM, RVWMO | 0.816 | 0.806 | 0.816 |
+| BOOM, TSO | 0.746 | 0.793 | 0.755 |
+| P870, RVWMO | 0.764 | 0.761 | 0.760 |
+| P870, TSO | 0.699 | 0.747 | 0.709 |
+
+Even with a perfect predictor, DoM+VP under TSO (0.793 / 0.747) stays below
+plain DoM under RVWMO (0.816 / 0.764). So the paper's x86 result ("VP
+recovers DoM's cost") is partly a recovery of TSO's own cost, which RVWMO
+does not pay in the first place.
+
+**What this says about parallel validation.**
+
+- The experiment confirms the premise of §1. Serialized validation is
+  harmless when the memory model already serializes loads and harmful when it
+  does not. The per-benchmark losses under RVWMO line up with the TSO gains,
+  so they come from the VP-shadow and not from the predictor.
+- It does not measure what parallel validation would gain. Under RVWMO the
+  benefit available to VP is narrower than under TSO: DoM already keeps
+  younger independent misses in flight, so VP can only add the gain from
+  letting a predicted load's *dependents* proceed. A reasonable target for
+  the §6 implementation, with the oracle predictor, is
+  `dom_vp100 ≥ dom` on every benchmark, with the gain concentrated where
+  dependent misses chain (mcf). The TSO gains (+6–7%) are an optimistic
+  ceiling, not an expected result.
+- §7's first validation step therefore stays: with `vpValidations=1` and
+  `vpShadow=full`, the new code must reproduce today's `dom_vp100` numbers
+  exactly before any parallel configuration is measured.

@@ -140,14 +140,21 @@ grid: ## SPEC grid: MAIN_DEFENSES x CORES x every region (resumable)
 perf: grid
 
 # ---- Causal checks (RQ3 window, TSO, warmup). Resumable like `grid`.
-.PHONY: window-sweep
-window-sweep: ## P870 with window structures scaled (1/4, 1/2, 1x, ROB-filling) x 4 defenses
-	$(RUN) 'python3 scripts/run_experiment.py --suite spec --size $(SIZE) --cores sweep \
+.PHONY: window-sweep rob-sweep
+window-sweep: ## P870 with window structures scaled (1/4, 1/2, LSQ/regs unbounded) x 4 defenses
+	$(RUN) 'python3 scripts/run_experiment.py --suite spec --size $(SIZE) \
+	        --cores p870_w25 p870_w50 p870_full \
 	        --defenses baseline fence spt_l1 dom --jobs $(JOBS) $(EXTRA)'
-	$(RUN) 'python3 scripts/run_experiment.py --suite spec --size $(SIZE) --cores boom_w100 \
-	        --defenses baseline --jobs $(JOBS) $(EXTRA)'
+	@# The stock cores: baseline only, for occupancy. Their defense runs are the
+	@# main grid's (same simulation, results/fingerprint_equivalence.json).
+	$(RUN) 'python3 scripts/run_experiment.py --suite spec --size $(SIZE) \
+	        --cores boom_w100 p870_w100 --defenses baseline --jobs $(JOBS) $(EXTRA)'
 
 .PHONY: tso
+rob-sweep: ## P870 with unbounded LSQ/IQ/regs, ROB 128/256/512 (1120 = p870_full) x 4 defenses
+	$(RUN) 'python3 scripts/run_experiment.py --suite spec --size $(SIZE) --cores robsweep \
+	        --defenses baseline fence spt_l1 dom --jobs $(JOBS) $(EXTRA)'
+
 tso: ## DoM, DoM+LVP, DoM+oracle VP with the x86-TSO M-shadow, on CORES
 	$(RUN) 'python3 scripts/run_experiment.py --suite spec --size $(SIZE) --cores $(CORES) \
 	        --defenses tso --jobs $(JOBS) $(EXTRA)'

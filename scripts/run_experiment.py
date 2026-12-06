@@ -112,7 +112,10 @@ TSO_DEFENSES = ["dom_tso", "dom_lvp_tso", "dom_vp100_tso"]
 # (widths, caches and memory stay the P870's). Rename registers (physical
 # minus the 32 architectural) scale, not the totals. The ROB alone does not
 # bound the P870's window (its 48-entry LQ/SQ fill first), so p870_full
-# keeps the 1120-entry ROB and grows everything else until the ROB can fill.
+# keeps the 1120-entry ROB and grows everything else so that nothing but the
+# ROB can bind. It still does not fill (31% on average): branch mispredicts
+# drain it first. p870_rob* keep p870_full's LSQ/regs and shrink only the
+# ROB, so that the ROB is the binding structure (ROB-only sweep).
 # boom_w100/p870_w100 are the stock cores, re-run on the build that records
 # ROB/LQ/SQ occupancy.
 _P870 = dict(numROBEntries=1120, numIQEntries=176, LQEntries=48, SQEntries=48,
@@ -126,6 +129,9 @@ def _scaled(f):
                 numPhysIntRegs=32 + p["renameInt"], numPhysFloatRegs=32 + p["renameFloat"])
 
 
+_UNBOUNDED = dict(numROBEntries=1120, numIQEntries=512, LQEntries=512, SQEntries=384,
+                  numPhysIntRegs=1056, numPhysFloatRegs=1056, forwardComSize=72)
+
 CORE_VARIANTS = {
     "boom": ("boom", {}),
     "p870": ("p870", {}),
@@ -138,11 +144,13 @@ CORE_VARIANTS = {
     # the TimeBuffer assert (namd). 72 > (512 + issueWidth) / wbWidth. Timing
     # is unchanged: on regions that ran without it, every stat matched except
     # the idle-vs-ticked split (the activity window is back+forward cycles).
-    "p870_full": ("p870", dict(numROBEntries=1120, numIQEntries=512, LQEntries=512,
-                               SQEntries=384, numPhysIntRegs=1056, numPhysFloatRegs=1056,
-                               forwardComSize=72)),
+    "p870_full": ("p870", _UNBOUNDED),
+    "p870_rob128": ("p870", dict(_UNBOUNDED, numROBEntries=128)),
+    "p870_rob256": ("p870", dict(_UNBOUNDED, numROBEntries=256)),
+    "p870_rob512": ("p870", dict(_UNBOUNDED, numROBEntries=512)),
 }
 WINDOW_SWEEP = ["p870_w25", "p870_w50", "p870_w100", "p870_full"]
+ROB_SWEEP = ["p870_rob128", "p870_rob256", "p870_rob512"]  # + p870_full = ROB 1120
 
 # PoC workloads: (name, binary stem, #cpus, is-poc)
 POCS = [
@@ -701,7 +709,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--suite", default="poc", choices=["poc", "spec", "sweep", "square"])
     ap.add_argument("--cores", nargs="+", default=["boom"],
-                    choices=list(CORE_VARIANTS) + ["sweep"],
+                    choices=list(CORE_VARIANTS) + ["sweep", "robsweep"],
                     help="core labels (CORE_VARIANTS); 'sweep' = the P870 window sweep")
     ap.add_argument("--defenses", nargs="+", default=None,
                     choices=sorted(DEFENSES) + ["all", "main", "tso"],
@@ -734,7 +742,8 @@ def main():
                     help="--reindex: accept runs from different simulator fingerprints")
     args = ap.parse_args()
     args.cores = list(dict.fromkeys(
-        c for x in args.cores for c in (WINDOW_SWEEP if x == "sweep" else [x])))
+        c for x in args.cores
+        for c in {"sweep": WINDOW_SWEEP, "robsweep": ROB_SWEEP}.get(x, [x])))
 
     if args.reindex:
         recs = reindex(args.allow_mixed)
