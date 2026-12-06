@@ -459,9 +459,26 @@ LSQ::recvTimingResp(PacketPtr pkt)
     if (auto *check = dynamic_cast<VpCheckState *>(pkt->senderState)) {
         DynInstPtr inst = check->inst;
         if (!inst->isSquashed()) {
-            cpu->spt.vpChecked(inst,
-                std::memcmp(pkt->getConstPtr<uint8_t>(), inst->memData,
-                            inst->effSize) == 0);
+            panic_if(pkt->isError(), "Value validation received an error");
+            if (pkt->isSpecMiss()) {
+                // No data was returned and no lower-level access occurred.
+                // Keep the VP shadow and retry normally once unshadowed.
+                cpu->spt.vpCheckMissed(inst);
+            } else {
+                if (pkt->req->isSpecHitOnly()) {
+                    // As for an ordinary speculative L1 hit, replacement
+                    // and prefetch updates wait for the visibility point.
+                    cpu->spt.noteDomHit(inst);
+                }
+                cpu->spt.vpChecked(inst,
+                    std::memcmp(pkt->getConstPtr<uint8_t>(), inst->memData,
+                                inst->effSize) == 0);
+            }
+        }
+        // Preserve coherence notifications carried by validation responses.
+        if (pkt->isInvalidate()) {
+            for (ThreadID tid = 0; tid < numThreads; tid++)
+                thread[tid].checkSnoop(pkt);
         }
         delete check;
         delete pkt;

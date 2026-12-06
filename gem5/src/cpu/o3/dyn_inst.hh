@@ -198,6 +198,8 @@ class DynInst : public ExecContext, public RefCounted
         DomHitPending,
         VpPending,
         VpChecking,
+        VpCheckMissed,         /// Validation missed under a shadow
+        VpFailed,              /// Keep a failed prediction's shadow to squash
         SptShadowPublic,       /// L1D bytes it read were public (shadow L1)
         SptDataPublic,         /// Store data was public at commit
         MaxFlags
@@ -993,6 +995,10 @@ class DynInst : public ExecContext, public RefCounted
     void vpPending(bool f) { instFlags[VpPending] = f; }
     bool vpChecking() const { return instFlags[VpChecking]; }
     void vpChecking(bool f) { instFlags[VpChecking] = f; }
+    bool vpCheckMissed() const { return instFlags[VpCheckMissed]; }
+    void vpCheckMissed(bool f) { instFlags[VpCheckMissed] = f; }
+    bool vpFailed() const { return instFlags[VpFailed]; }
+    void vpFailed(bool f) { instFlags[VpFailed] = f; }
     bool sptShadowPublic() const { return instFlags[SptShadowPublic]; }
     void sptShadowPublic(bool f) { instFlags[SptShadowPublic] = f; }
     bool sptDataPublic() const { return instFlags[SptDataPublic]; }

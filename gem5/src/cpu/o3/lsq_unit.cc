@@ -1689,6 +1689,9 @@ LSQUnit::sendVpCheck(const DynInstPtr &inst)
         cpu->dataRequestorId(), inst->pcState().instAddr(),
         inst->contextId());
     req->setPaddr(inst->physEffAddr);
+    req->clearFlags(Request::SPEC_HIT_ONLY);
+    if (cpu->spt.domShadowed(inst))
+        req->setFlags(Request::SPEC_HIT_ONLY);
     PacketPtr pkt = Packet::createRead(req);
     pkt->allocate();
     pkt->senderState = new LSQ::VpCheckState(inst);

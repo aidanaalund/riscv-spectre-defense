@@ -100,6 +100,7 @@ class SPT : public SpecShadowObserver
     void noteDomHold(const DynInstPtr &inst, bool after_miss);
     bool vpPredict(const DynInstPtr &inst, uint8_t *data, unsigned size);
     void vpChecked(const DynInstPtr &inst, bool match);
+    void vpCheckMissed(const DynInstPtr &inst);
     void vpTrain(const DynInstPtr &inst);
 
     /** Taint queries. Untracked registers (x0, CSRs) are public. */
@@ -184,7 +185,6 @@ class SPT : public SpecShadowObserver
         unsigned confidence = 0;
     };
     std::vector<VpEntry> vpTable;
-    DynInstPtr vpInFlight[MaxThreads];
 
     /** One taint bit per renameable physical register (by flat index). */
     std::vector<uint8_t> taint;
@@ -230,6 +230,7 @@ class SPT : public SpecShadowObserver
         statistics::Scalar vpPredictions;
         statistics::Scalar vpInjectedErrors;
         statistics::Scalar vpChecks;
+        statistics::Scalar vpCheckMisses;
         statistics::Scalar vpCorrect;
         statistics::Scalar vpWrong;
     } stats;

@@ -450,7 +450,9 @@ SPT::updateVisibility(ThreadID tid)
             if (inst->isMemRef() && !inst->translationCompleted())
                 prev_ok = false;
         }
-        if (inst->vpPending())
+        // A failed prediction must continue to shadow younger accesses
+        // until commit processes its ReExec fault and squashes them.
+        if (inst->vpPending() || inst->vpFailed())
             prev_ok = false;
         // M-shadow (TSO): from rename until its data returns, a load
         // shadows younger instructions, since an invalidation could still
@@ -687,36 +689,44 @@ SPT::vpPredict(const DynInstPtr &inst, uint8_t *data, unsigned size)
 void
 SPT::vpIssueCheck(ThreadID tid)
 {
-    DynInstPtr &busy = vpInFlight[tid];
-    if (busy && busy->isSquashed())
-        busy = nullptr;
-    if (busy)
-        return;
     for (const DynInstPtr &inst : cpu->rob.getInstList(tid)) {
-        if (inst->isSquashed() || !inst->vpPending())
+        if (inst->isSquashed() || !inst->vpPending() || inst->vpChecking())
             continue;
-        if (!inst->specUnsquashable() || inst->vpChecking())
-            return;
+        // TC'20 Section 7: validation obeys DoM too. A shadowed
+        // validation may hit in L1, but a miss waits until unshadowed.
+        // Do not poll a known miss each tick. Younger validations can
+        // still probe L1 while this one is waiting or outstanding.
+        if (inst->vpCheckMissed() && !inst->specUnsquashable())
+            continue;
         if (cpu->iew.ldstQueue.sendVpCheck(inst)) {
             inst->vpChecking(true);
-            busy = inst;
             stats.vpChecks++;
         }
+        // At most one new validation request per thread per cycle.
         return;
     }
 }
 
 void
+SPT::vpCheckMissed(const DynInstPtr &inst)
+{
+    inst->vpChecking(false);
+    inst->vpCheckMissed(true);
+    stats.vpCheckMisses++;
+    cpu->wakeCPU();
+}
+
+void
 SPT::vpChecked(const DynInstPtr &inst, bool match)
 {
-    if (vpInFlight[inst->threadNumber] == inst)
-        vpInFlight[inst->threadNumber] = nullptr;
     inst->vpChecking(false);
+    inst->vpCheckMissed(false);
     inst->vpPending(false);
     if (match) {
         stats.vpCorrect++;
     } else {
         stats.vpWrong++;
+        inst->vpFailed(true);
         inst->fault = std::make_shared<ReExec>();
     }
     DPRINTF(SPT, "[sn:%llu] PC %s value prediction %s\n", inst->seqNum,
@@ -797,7 +807,9 @@ SPT::SPTStats::SPTStats(CPU *cpu)
       ADD_STAT(vpInjectedErrors, statistics::units::Count::get(),
                "Predictions deliberately corrupted (vpErrorRate)"),
       ADD_STAT(vpChecks, statistics::units::Count::get(),
-               "Validation accesses issued"),
+               "Validation requests issued, including hit-only probes"),
+      ADD_STAT(vpCheckMisses, statistics::units::Count::get(),
+               "Hit-only validation misses deferred until unshadowed"),
       ADD_STAT(vpCorrect, statistics::units::Count::get(),
                "Predictions confirmed by validation"),
       ADD_STAT(vpWrong, statistics::units::Count::get(),
