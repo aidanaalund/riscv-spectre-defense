@@ -753,9 +753,10 @@ def sweep_points(data, size):
         if not benches or not all(a and a["complete"] and a.get("rob_occ") is not None
                                   for a in base):
             continue
-        # BOOM's defense runs are the main grid's (identical build, see
-        # results/fingerprint_equivalence.json); boom_w100 adds occupancy.
-        costs_from = "boom" if label == "boom_w100" else label
+        # The stock cores' defense runs are the main grid's (identical
+        # simulation, results/fingerprint_equivalence.json); the *_w100 runs
+        # add occupancy.
+        costs_from = {"boom_w100": "boom", "p870_w100": "p870"}.get(label, label)
         cost = {}
         for d in SWEEP_DEFENSES:
             vals = [norm.get((costs_from, d, b)) for b in benches]

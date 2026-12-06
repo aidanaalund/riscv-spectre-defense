@@ -38,6 +38,8 @@ def main():
         if not os.path.exists(pa):
             continue
         sa, sb = stats(pa), stats(pb)
+        if not sa or not sb:
+            continue  # a crashed run left an empty stats.txt
         diffs = [k for k in sa.keys() & sb.keys() if sa[k] != sb[k]]
         if diffs:
             differ += 1

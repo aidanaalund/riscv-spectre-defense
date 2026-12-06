@@ -133,8 +133,14 @@ CORE_VARIANTS = {
     "p870_w25": ("p870", _scaled(0.25)),
     "p870_w50": ("p870", _scaled(0.5)),
     "p870_w100": ("p870", {}),
+    # forwardComSize: with a 512-entry LQ, a burst of returning loads can need
+    # more than wbWidth x 5 writeback slots in IEW::instToCommit, which trips
+    # the TimeBuffer assert (namd). 72 > (512 + issueWidth) / wbWidth. Timing
+    # is unchanged: on regions that ran without it, every stat matched except
+    # the idle-vs-ticked split (the activity window is back+forward cycles).
     "p870_full": ("p870", dict(numROBEntries=1120, numIQEntries=512, LQEntries=512,
-                               SQEntries=384, numPhysIntRegs=1056, numPhysFloatRegs=1056)),
+                               SQEntries=384, numPhysIntRegs=1056, numPhysFloatRegs=1056,
+                               forwardComSize=72)),
 }
 WINDOW_SWEEP = ["p870_w25", "p870_w50", "p870_w100", "p870_full"]
 
