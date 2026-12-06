@@ -395,6 +395,11 @@ class MSHR : public QueueEntry, public Printable
 
     TargetList deferredTargets;
 
+    // DoM readers may consume a fetch initiated by a safe operation, but
+    // must never affect that fetch's command, allocation, or replay. Keep
+    // them separate from targets/deferredTargets for that reason.
+    std::list<QueueEntry::Target> specTargets;
+
   public:
     /**
      * Check if this MSHR contains only compatible writes, and if they
@@ -434,6 +439,19 @@ class MSHR : public QueueEntry, public Printable
      */
     void allocateTarget(PacketPtr target, Tick when, Counter order,
                         bool alloc_on_fill);
+    void allocateSpecTarget(PacketPtr pkt, Tick when, Counter order)
+    {
+        assert(pkt->req->isSpecHitOnly() && pkt->isRead());
+        assert(!pkt->needsWritable());
+        specTargets.emplace_back(pkt, when, order);
+    }
+
+    std::list<QueueEntry::Target> takeSpecTargets()
+    {
+        std::list<QueueEntry::Target> result;
+        result.swap(specTargets);
+        return result;
+    }
     bool handleSnoop(PacketPtr target, Counter order);
 
     /** A simple constructor. */
@@ -444,7 +462,7 @@ class MSHR : public QueueEntry, public Printable
      * @return The current number of allocated targets.
      */
     int getNumTargets() const
-    { return targets.size() + deferredTargets.size(); }
+    { return targets.size() + deferredTargets.size() + specTargets.size(); }
 
     /**
      * Extracts the subset of the targets that can be serviced given a

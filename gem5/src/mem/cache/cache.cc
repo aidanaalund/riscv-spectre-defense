@@ -1479,6 +1479,9 @@ Cache::sendMSHRQueuePacket(MSHR* mshr)
                     "Deallocating mshr target %#x.\n",
                     mshr->blkAddr);
 
+            // A cancelled prefetch will not produce a response. Release
+            // its DoM readers without allowing them to restart the fetch.
+            serviceSpecTargets(mshr, nullptr, nullptr);
             // Deallocate the mshr target
             if (mshrQueue.forceDeallocateTarget(mshr)) {
                 // Clear block if this deallocation resulted freed an

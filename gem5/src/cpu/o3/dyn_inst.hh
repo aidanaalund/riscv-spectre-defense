@@ -195,6 +195,7 @@ class DynInst : public ExecContext, public RefCounted
         SpecPendingSquash,     /// Tainted mispredict: squash deferred
         SpecSquashRaised,      /// Deferred squash has been sent to commit
         DomMissed,
+        DomCacheMiss,          /// A hit-only miss with a reusable address
         DomHitPending,
         VpPending,
         VpChecking,
@@ -989,6 +990,8 @@ class DynInst : public ExecContext, public RefCounted
     void specSquashRaised(bool f) { instFlags[SpecSquashRaised] = f; }
     bool domMissed() const { return instFlags[DomMissed]; }
     void domMissed(bool f) { instFlags[DomMissed] = f; }
+    bool domCacheMiss() const { return instFlags[DomCacheMiss]; }
+    void domCacheMiss(bool f) { instFlags[DomCacheMiss] = f; }
     bool domHitPending() const { return instFlags[DomHitPending]; }
     void domHitPending(bool f) { instFlags[DomHitPending] = f; }
     bool vpPending() const { return instFlags[VpPending]; }

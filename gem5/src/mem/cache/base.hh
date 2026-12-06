@@ -505,6 +505,8 @@ class BaseCache : public ClockedObject
                                     Tick request_time);
 
     void handleSpecHitOnly(PacketPtr pkt);
+    MSHR *findSpecReadMSHR(Addr addr, bool secure);
+    void serviceSpecTargets(MSHR *mshr, PacketPtr response, CacheBlk *blk);
 
     /*
      * Handle a timing request that missed in the cache
@@ -1154,6 +1156,7 @@ class BaseCache : public ClockedObject
 
         statistics::Scalar specHits;
         statistics::Scalar specMisses;
+        statistics::Scalar specMshrHits;
         statistics::Scalar specReleases;
 
         /** Per-command statistics */
@@ -1170,6 +1173,9 @@ class BaseCache : public ClockedObject
     void init() override;
 
     void specRelease(const RequestPtr &req);
+
+    /** Non-mutating readiness check for a previously deferred DoM read. */
+    bool specReadReady(Addr addr, bool secure = false);
 
     /** Attach a shadow-L1 observer (see SpecShadowObserver). */
     void

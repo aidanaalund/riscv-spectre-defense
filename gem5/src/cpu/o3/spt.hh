@@ -97,6 +97,7 @@ class SPT : public SpecShadowObserver
 
     void noteDomSent(const DynInstPtr &inst);
     void noteDomHit(const DynInstPtr &inst);
+    void noteVpHit(const DynInstPtr &inst);
     void noteDomHold(const DynInstPtr &inst, bool after_miss);
     bool vpPredict(const DynInstPtr &inst, uint8_t *data, unsigned size);
     void vpChecked(const DynInstPtr &inst, bool match);
@@ -155,6 +156,7 @@ class SPT : public SpecShadowObserver
     /** Public-byte mask of [addr, addr+size) within addr's line. */
     uint64_t lineMask(Addr addr, unsigned size) const;
     void domRelease(const DynInstPtr &inst);
+    bool domReadReady(const DynInstPtr &inst) const;
     void vpIssueCheck(ThreadID tid);
     bool vpOracle(const DynInstPtr &inst, uint8_t *data, unsigned size);
     bool vpLastValue(const DynInstPtr &inst, uint8_t *data, unsigned size);
@@ -174,6 +176,7 @@ class SPT : public SpecShadowObserver
     const double vpCoverage;
     const double vpErrorRate;
     const unsigned vpConfidence;
+    const unsigned vpIssueWidth;
     std::mt19937_64 vpRng;
     std::uniform_real_distribution<double> vpUniform;
 
@@ -231,6 +234,7 @@ class SPT : public SpecShadowObserver
         statistics::Scalar vpInjectedErrors;
         statistics::Scalar vpChecks;
         statistics::Scalar vpCheckMisses;
+        statistics::Scalar vpSpecHits;
         statistics::Scalar vpCorrect;
         statistics::Scalar vpWrong;
     } stats;

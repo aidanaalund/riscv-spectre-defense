@@ -318,6 +318,7 @@ NoncoherentCache::serviceMSHRTargets(MSHR *mshr, const PacketPtr pkt,
     // Reponses are filling and bring in writable blocks, therefore
     // there should be no deferred targets and all the non-deferred
     // targets are now serviced.
+    serviceSpecTargets(mshr, pkt, blk);
     assert(mshr->getNumTargets() == 0);
 }
 

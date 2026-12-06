@@ -468,7 +468,7 @@ LSQ::recvTimingResp(PacketPtr pkt)
                 if (pkt->req->isSpecHitOnly()) {
                     // As for an ordinary speculative L1 hit, replacement
                     // and prefetch updates wait for the visibility point.
-                    cpu->spt.noteDomHit(inst);
+                    cpu->spt.noteVpHit(inst);
                 }
                 cpu->spt.vpChecked(inst,
                     std::memcmp(pkt->getConstPtr<uint8_t>(), inst->memData,

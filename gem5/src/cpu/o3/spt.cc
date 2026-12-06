@@ -113,6 +113,7 @@ SPT::SPT(CPU *_cpu, const BaseO3CPUParams &p, unsigned num_phys_regs)
       vpCoverage(p.vpCoverage),
       vpErrorRate(p.vpErrorRate),
       vpConfidence(p.vpConfidence),
+      vpIssueWidth(p.issueWidth),
       vpRng(p.vpSeed),
       vpUniform(0.0, 1.0),
       vpTable(p.vpTableEntries),
@@ -323,7 +324,8 @@ SPT::gateBlocks(const DynInstPtr &inst) const
         return inst->isMemRef() && !inst->specUnsquashable();
       case Mode::Dom:
         return inst->isLoad() && inst->domMissed() &&
-               !inst->specUnsquashable();
+               !inst->specUnsquashable() &&
+               !(inst->domCacheMiss() && domReadReady(inst));
       case Mode::Spt:
         // Transmitters at the VP were declassified by tick(), so a tainted
         // address here always means "not yet unsquashable".
@@ -613,6 +615,13 @@ SPT::noteDomHit(const DynInstPtr &inst)
 }
 
 void
+SPT::noteVpHit(const DynInstPtr &inst)
+{
+    stats.vpSpecHits++;
+    inst->domHitPending(true);
+}
+
+void
 SPT::noteDomHold(const DynInstPtr &inst, bool after_miss)
 {
     if (after_miss)
@@ -620,6 +629,9 @@ SPT::noteDomHold(const DynInstPtr &inst, bool after_miss)
     else
         stats.domHeld++;
     inst->domMissed(true);
+    // Split/LLSC/uncacheable/local operations cannot use hit-only reads.
+    // Only a real hit-only cache miss can retry early on a safe fill/fetch.
+    inst->domCacheMiss(after_miss);
     noteDelayed(inst);
     DPRINTF(SPT, "[sn:%llu] PC %s shadowed %s: held until unshadowed\n",
             inst->seqNum, inst->pcState(),
@@ -689,22 +701,34 @@ SPT::vpPredict(const DynInstPtr &inst, uint8_t *data, unsigned size)
 void
 SPT::vpIssueCheck(ThreadID tid)
 {
+    unsigned issued = 0;
     for (const DynInstPtr &inst : cpu->rob.getInstList(tid)) {
         if (inst->isSquashed() || !inst->vpPending() || inst->vpChecking())
             continue;
         // TC'20 Section 7: validation obeys DoM too. A shadowed
         // validation may hit in L1, but a miss waits until unshadowed.
-        // Do not poll a known miss each tick. Younger validations can
-        // still probe L1 while this one is waiting or outstanding.
-        if (inst->vpCheckMissed() && !inst->specUnsquashable())
+        // Retry a known miss as soon as its line is resident or a safe
+        // fetch is available to join, even if an older shadow remains.
+        if (inst->vpCheckMissed() && !inst->specUnsquashable() &&
+            !domReadReady(inst)) {
             continue;
-        if (cpu->iew.ldstQueue.sendVpCheck(inst)) {
-            inst->vpChecking(true);
-            stats.vpChecks++;
         }
-        // At most one new validation request per thread per cycle.
-        return;
+        if (!cpu->iew.ldstQueue.sendVpCheck(inst))
+            return;
+        inst->vpChecking(true);
+        stats.vpChecks++;
+        // Use configured issue bandwidth and the LSQ's cache-port budget,
+        // rather than imposing a separate one-validation-per-cycle cap.
+        if (++issued >= vpIssueWidth)
+            return;
     }
+}
+
+bool
+SPT::domReadReady(const DynInstPtr &inst) const
+{
+    return l1d && l1d->specReadReady(inst->physEffAddr,
+                                    inst->memReqFlags & Request::SECURE);
 }
 
 void
@@ -793,11 +817,11 @@ SPT::SPTStats::SPTStats(CPU *cpu)
       ADD_STAT(domHitOnlyLoads, statistics::units::Count::get(),
                "Shadowed loads sent to the L1 as hit-only"),
       ADD_STAT(domSpecHits, statistics::units::Count::get(),
-               "Hit-only loads served by an L1 hit"),
+               "Hit-only loads served by L1 or an existing safe fetch"),
       ADD_STAT(domSpecMisses, statistics::units::Count::get(),
                "Hit-only loads that missed and were held"),
       ADD_STAT(domHeld, statistics::units::Count::get(),
-               "Shadowed split/LLSC loads held without an access"),
+               "Shadowed special/split loads held without a cache access"),
       ADD_STAT(domReleases, statistics::units::Count::get(),
                "Deferred replacement updates sent to the L1"),
       ADD_STAT(vpQueries, statistics::units::Count::get(),
@@ -810,6 +834,8 @@ SPT::SPTStats::SPTStats(CPU *cpu)
                "Validation requests issued, including hit-only probes"),
       ADD_STAT(vpCheckMisses, statistics::units::Count::get(),
                "Hit-only validation misses deferred until unshadowed"),
+      ADD_STAT(vpSpecHits, statistics::units::Count::get(),
+               "Validations served while speculative by L1 or a safe fetch"),
       ADD_STAT(vpCorrect, statistics::units::Count::get(),
                "Predictions confirmed by validation"),
       ADD_STAT(vpWrong, statistics::units::Count::get(),

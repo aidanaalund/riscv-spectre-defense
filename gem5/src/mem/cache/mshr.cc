@@ -361,6 +361,7 @@ void
 MSHR::deallocate()
 {
     assert(targets.empty());
+    assert(specTargets.empty());
     targets.resetFlags();
     assert(deferredTargets.isReset());
     inService = false;

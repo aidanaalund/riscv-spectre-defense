@@ -544,12 +544,89 @@ BaseCache::handleSpecHitOnly(PacketPtr pkt)
         handleTimingReqHit(pkt, blk, clockEdge(lat));
         return;
     }
+    if (MSHR *mshr = findSpecReadMSHR(pkt->getAddr(), pkt->isSecure())) {
+        // TC'20 Section 6: a safe operation already owns this fetch.
+        // Do not allocate a new MSHR or alter the safe request's flags.
+        Tick ready = clockEdge(calculateTagOnlyLatency(
+            pkt->headerDelay, lookupLatency));
+        pkt->headerDelay = pkt->payloadDelay = 0;
+        incMissCount(pkt);
+        stats.cmdStats(pkt).mshrHits[pkt->req->requestorId()]++;
+        stats.specMshrHits++;
+        mshr->allocateSpecTarget(pkt, ready, order++);
+        if (mshr->getNumTargets() >= numTarget) {
+            noTargetMSHR = mshr;
+            setBlocked(Blocked_NoTargets);
+        }
+        return;
+    }
     Cycles lat = calculateTagOnlyLatency(pkt->headerDelay, lookupLatency);
     pkt->headerDelay = pkt->payloadDelay = 0;
     stats.specMisses++;
     pkt->makeTimingResponse();
     pkt->setSpecMiss();
     cpuSidePort.schedTimingResp(pkt, clockEdge(lat));
+}
+
+MSHR *
+BaseCache::findSpecReadMSHR(Addr addr, bool secure)
+{
+    MSHR *mshr = mshrQueue.findMatch(addr & ~Addr(blkSize - 1), secure);
+    if (!mshr || mshr->isUncacheable() || mshr->isForward ||
+        !mshr->hasTargets() || mshr->hasLockedRMWReadTarget() ||
+        mshr->getNumTargets() >= numTarget) {
+        return nullptr;
+    }
+    const PacketPtr safe = mshr->getTarget()->pkt;
+    if (safe->req->isSpecHitOnly() || safe->req->isCacheMaintenance() ||
+        safe->isLockedRMW() || safe->req->isLLSC()) {
+        return nullptr;
+    }
+    return mshr;
+}
+
+bool
+BaseCache::specReadReady(Addr addr, bool secure)
+{
+    CacheBlk *blk = tags->findBlock({addr, secure});
+    return (blk && blk->isSet(CacheBlk::ReadableBit)) ||
+           findSpecReadMSHR(addr, secure);
+}
+
+void
+BaseCache::serviceSpecTargets(MSHR *mshr, PacketPtr response, CacheBlk *blk)
+{
+    auto targets = mshr->takeSpecTargets();
+    if (targets.empty())
+        return;
+    if (mshr == noTargetMSHR) {
+        noTargetMSHR = nullptr;
+        clearBlocked(Blocked_NoTargets);
+    }
+    // Process after the normal targets so committed stores are reflected.
+    // An invalidation/cancelled fetch must not let these readers initiate
+    // a second transaction: return a speculative miss for the CPU to retry.
+    const bool readable = response && !response->isError() &&
+        !mshr->hasPostInvalidate() &&
+        (!response->isInvalidate() || mshr->wasWholeLineWrite) &&
+        blk && blk->isSet(CacheBlk::ReadableBit);
+    for (const auto &target : targets) {
+        PacketPtr pkt = target.pkt;
+        const Tick completion = std::max(target.readyTime,
+            clockEdge(responseLatency) +
+            (response ? response->payloadDelay : 0));
+        if (readable) {
+            satisfyRequest(pkt, blk, true, mshr->hasPostDowngrade());
+            stats.cmdStats(pkt).missLatency[pkt->req->requestorId()] +=
+                completion - target.recvTime;
+        }
+        pkt->makeTimingResponse();
+        if (!readable)
+            pkt->setSpecMiss();
+        if (response && response->isError())
+            pkt->copyError(response);
+        cpuSidePort.schedTimingResp(pkt, completion);
+    }
 }
 
 void
@@ -684,6 +761,7 @@ BaseCache::recvTimingResp(PacketPtr pkt)
     }
 
     serviceMSHRTargets(mshr, pkt, blk);
+    serviceSpecTargets(mshr, pkt, blk);
     // We are stopping servicing targets early for the Locked RMW Read until
     // the write comes.
     if (!mshr->hasLockedRMWReadTarget()) {
@@ -2409,6 +2487,8 @@ BaseCache::CacheStats::CacheStats(BaseCache &c)
              "SPEC_HIT_ONLY reads served without a replacement update"),
     ADD_STAT(specMisses, statistics::units::Count::get(),
              "SPEC_HIT_ONLY reads answered with a spec-miss"),
+    ADD_STAT(specMshrHits, statistics::units::Count::get(),
+             "SPEC_HIT_ONLY reads coalesced with an existing safe fetch"),
     ADD_STAT(specReleases, statistics::units::Count::get(),
              "Deferred replacement updates applied by specRelease"),
     cmd(MemCmd::NUM_MEM_CMDS)

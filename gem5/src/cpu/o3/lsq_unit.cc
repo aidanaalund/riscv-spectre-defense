@@ -1383,6 +1383,7 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
     const bool dom_shadowed = cpu->spt.domShadowed(load_inst);
     if (dom_shadowed && (request->isSplit() ||
                          request->mainReq()->isLLSC() ||
+                         request->mainReq()->isUncacheable() ||
                          request->mainReq()->isLocalAccess())) {
         domHold(load_inst, request, false);
         return NoFault;
