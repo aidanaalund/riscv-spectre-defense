@@ -837,7 +837,7 @@ ROB_SWEEP = [("p870_rob128", "ROB 128"), ("p870_rob256", "ROB 256"),
 
 
 def plot_rob_sweep(data):
-    _plot_sweep(data, ROB_SWEEP, "ROB-only sweep on the P870 (LSQ, IQ, registers unbounded)",
+    _plot_sweep(data, ROB_SWEEP, "ROB size sweep (unbounded LSQ/IQ/RF, Large core)",
                 "fig7_rob", "Average instructions in flight (baseline, log scale)")
 
 
