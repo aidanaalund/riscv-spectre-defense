@@ -159,6 +159,12 @@ tso: ## DoM, DoM+LVP, DoM+oracle VP with the x86-TSO M-shadow, on CORES
 	$(RUN) 'python3 scripts/run_experiment.py --suite spec --size $(SIZE) --cores $(CORES) \
 	        --defenses tso --jobs $(JOBS) $(EXTRA)'
 
+# The RVWMO half is the main grid (baseline, dom, dom_lvp, dom_vp100 on CORES).
+.PHONY: tso-real
+tso-real: ## Real x86-TSO core (needsTSO) + M-shadow: baseline, DoM, DoM+LVP, DoM+oracle VP on CORES
+	$(RUN) 'python3 scripts/run_experiment.py --suite spec --size $(SIZE) \
+	        --cores $(addsuffix _tso,$(CORES)) --defenses baseline tso --jobs $(JOBS) $(EXTRA)'
+
 .PHONY: warmup-ckpts warmup-check
 warmup-ckpts: ## Re-checkpoint the pilot regions with 50M warmup into work/spec/test_w50
 	$(RUN) 'python3 scripts/spec.py rewarm --size test --into test_w50 --warmup 50000000 --jobs $(JOBS)'
@@ -186,6 +192,10 @@ experiment: poc grid ## Both matrices (security + performance)
 .PHONY: plot
 plot: ## Regenerate figures from results/results.json
 	$(RUN) 'python3 scripts/plot_results.py'
+
+.PHONY: plot-tso-real
+plot-tso-real: ## Only the RVWMO vs real-TSO figure and table (fig6_tso_real_*, tables_tso_real.md)
+	$(RUN) 'python3 scripts/plot_results.py --only tso-real'
 
 # Quick smoke test: one PoC run per defense on BOOM, nothing recorded.
 .PHONY: smoke

@@ -148,6 +148,18 @@ CORE_VARIANTS = {
     "p870_rob128": ("p870", dict(_UNBOUNDED, numROBEntries=128)),
     "p870_rob256": ("p870", dict(_UNBOUNDED, numROBEntries=256)),
     "p870_rob512": ("p870", dict(_UNBOUNDED, numROBEntries=512)),
+    # Memory model. The stock labels are RVWMO: gem5's O3 default
+    # needsTSO=False, which RiscvO3CPU and the core configs leave alone.
+    # *_tso make the core itself x86-TSO (gem5's own TSO mode, as X86CPU sets
+    # it): stores write back to the L1D one at a time, in order, and an
+    # invalidation that hits a load squashes every younger load too. Run with
+    # the *_tso defenses there, so DoM also casts the M-shadow that TSO
+    # requires of it (make tso-real). *_rvwmo spell out needsTSO=False; they
+    # simulate exactly what the stock labels do.
+    "boom_tso": ("boom", dict(needsTSO="True")),
+    "p870_tso": ("p870", dict(needsTSO="True")),
+    "boom_rvwmo": ("boom", dict(needsTSO="False")),
+    "p870_rvwmo": ("p870", dict(needsTSO="False")),
 }
 WINDOW_SWEEP = ["p870_w25", "p870_w50", "p870_w100", "p870_full"]
 ROB_SWEEP = ["p870_rob128", "p870_rob256", "p870_rob512"]  # + p870_full = ROB 1120

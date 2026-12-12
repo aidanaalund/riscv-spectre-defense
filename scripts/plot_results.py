@@ -378,7 +378,9 @@ CORE_LABEL = {"boom": "Small", "p870": "Large", "boom_w100": "Small",
               "p870_w25": "P870 window x1/4", "p870_w50": "P870 window x1/2",
               "p870_w100": "P870", "p870_full": "P870, LSQ/regs unbounded",
               "p870_rob128": "P870, ROB 128", "p870_rob256": "P870, ROB 256",
-              "p870_rob512": "P870, ROB 512"}
+              "p870_rob512": "P870, ROB 512",
+              "boom_tso": "Small, TSO", "p870_tso": "Large, TSO",
+              "boom_rvwmo": "Small, RVWMO", "p870_rvwmo": "Large, RVWMO"}
 # F1-F4 and T3 are about the two stock cores; the window-sweep labels and the
 # warmup-check size have their own figure (F5) and tables.
 MAIN_CORES = ("boom", "p870")
@@ -571,7 +573,7 @@ def plot_scaling(data):
                 pts[d] = ys
         if not pts:
             continue
-        fig, ax = plt.subplots(figsize=(4, 6.5))
+        fig, ax = plt.subplots(figsize=(3, 3.5))
         fig.patch.set_facecolor(SURFACE)
         for d, ys in pts.items():
             ax.plot([0, 1], ys, color=DEFENSE_COLOR[d], lw=2, zorder=2,
@@ -594,7 +596,7 @@ def plot_scaling(data):
             uniq.setdefault(f"{pts[d][0]:.1f}%", pts[d][0])
         left = _spread(list(uniq.values()), gap)
         for (txt, v), y in zip(uniq.items(), left):
-            ax.annotate(txt, (0, v), xytext=(-0.06, y), textcoords="data",
+            ax.annotate(txt, (0, v), xytext=(-0.03, y), textcoords="data",
                         ha="right", va="center", fontsize=7, color=INK2,
                         arrowprops=dict(arrowstyle="-", color=GRIDC, lw=0.6,
                                         relpos=(1, 0.5), shrinkA=1, shrinkB=4))
@@ -782,7 +784,7 @@ def _plot_sweep(data, sweep, title, fname, xlabel):
         if len(labels) < 2:
             continue
         name = dict(sweep)
-        fig, ax = plt.subplots(figsize=(6.4, 3.9))
+        fig, ax = plt.subplots(figsize=(5, 3))
         fig.patch.set_facecolor(SURFACE)
         xs = [pts[l]["rob"] for l in labels]
         for d in SWEEP_DEFENSES:
@@ -796,7 +798,7 @@ def _plot_sweep(data, sweep, title, fname, xlabel):
         ax.minorticks_off()
         ax.set_xlabel(xlabel, fontsize=8, color=INK2)
         ax.set_ylim(bottom=0)
-        ax.legend(fontsize=7.5, frameon=False, labelcolor=INK2, loc="upper left")
+        ax.legend(fontsize=7.5, frameon=False, labelcolor=INK2, loc="lower right")
         ax.set_title(title, fontsize=10, color=INK, loc="left")
         fig.tight_layout()
         _save(fig, f"{fname}_{size}.png")
@@ -837,7 +839,9 @@ ROB_SWEEP = [("p870_rob128", "ROB 128"), ("p870_rob256", "ROB 256"),
 
 
 def plot_rob_sweep(data):
-    _plot_sweep(data, ROB_SWEEP, "ROB size sweep (unbounded LSQ/IQ/RF, Large core)",
+    # _plot_sweep(data, ROB_SWEEP, "ROB size sweep (unbounded LSQ/IQ/RF, Large core)",
+                # "fig7_rob", "Average instructions in flight (baseline, log scale)")
+    _plot_sweep(data, ROB_SWEEP, "",
                 "fig7_rob", "Average instructions in flight (baseline, log scale)")
 
 
@@ -932,6 +936,169 @@ def table_tso(data, size):
                             + [f"{v:.3f}" for v in vals] + [f"{_gmean(vals):.3f}"])
         out.append(_md(["Measure"] + [_short(b) for b in benches] + ["GeoMean"], rows))
     return "\n\n".join(out)
+
+
+# ---- F6b: F6 on a core that is actually x86-TSO -------------------------------
+# F6's TSO half is the M-shadow alone, on a core that is still RVWMO
+# (needsTSO=False). Here the TSO half runs on <core>_tso: gem5's TSO mode
+# (needsTSO=True: in-order, one-at-a-time store writeback; an invalidation
+# that hits a load squashes every younger load), plus the M-shadow that DoM
+# needs under TSO. The RVWMO half is the main grid (needsTSO=False, no
+# M-shadow). Each half is normalized to its own baseline. make tso-real.
+TSO_REAL_CORES = ("p870",)
+TSO_REAL_PAIRS = [  # (label, core suffix, vp defense, its DoM, colour, hatched)
+    ("oracle VP, RVWMO", "", "dom_vp100", "dom", "dom_vp100", False),
+    ("oracle VP, TSO", "_tso", "dom_vp100_tso", "dom_tso", "dom_vp100", True),
+    ("last-value VP, RVWMO", "", "dom_lvp", "dom", "dom_lvp", False),
+    ("last-value VP, TSO", "_tso", "dom_lvp_tso", "dom_tso", "dom_lvp", True),
+]
+
+
+def tso_real_view(data, size):
+    labels = [c + s for c in TSO_REAL_CORES for s in ("", "_tso")]
+    return spec_view(data, size, labels)
+
+
+def tso_real_gains(data, size):
+    """(core, label) -> {bench: IPC with VP / IPC of DoM, GeoMean}. A core is
+    kept only when every pair, RVWMO and TSO, is complete on every bench."""
+    agg, _, _, benches = tso_real_view(data, size)
+    out = {}
+    for c in TSO_REAL_CORES:
+        per_core = {}
+        for label, sfx, vp, dom, _, _ in TSO_REAL_PAIRS:
+            per = {}
+            for b in benches:
+                a, d = agg.get((c + sfx, vp, b)), agg.get((c + sfx, dom, b))
+                if a and d and a["complete"] and d["complete"]:
+                    per[b] = a["ipc"] / d["ipc"]
+            if benches and len(per) == len(benches):
+                per["GeoMean"] = _gmean(list(per.values()))
+                per_core[(c, label)] = per
+        if len(per_core) == len(TSO_REAL_PAIRS):
+            out.update(per_core)
+    cores = [c for c in TSO_REAL_CORES if any(k[0] == c for k in out)]
+    return out, cores, benches
+
+
+def plot_tso_real(data):
+    plt, np = _mpl()
+    if not plt:
+        return
+    for size in _sizes(data):
+        gains, cores, benches = tso_real_gains(data, size)
+        if not cores:
+            continue
+        cats = benches + ["GeoMean"]
+        x = np.arange(len(cats))
+        slot = 0.8 / len(TSO_REAL_PAIRS)
+        fig, axes = plt.subplots(len(cores), 1, figsize=(9, 2.9 * len(cores) + 0.6),
+                                 sharey=True, squeeze=False)
+        fig.patch.set_facecolor(SURFACE)
+        for ax, c in zip(axes[:, 0], cores):
+            for k, (label, _, _, _, color, hatched) in enumerate(TSO_REAL_PAIRS):
+                per = gains[(c, label)]
+                ys = [100.0 * (per[b] - 1) for b in cats]
+                ax.bar(x - 0.4 + slot * (k + 0.5), ys, slot * 0.86,
+                       color=DEFENSE_COLOR[color], hatch="////" if hatched else None,
+                       edgecolor=SURFACE if hatched else None, linewidth=0, zorder=2,
+                       label=label)
+            ax.axhline(0, color=INK2, lw=1, zorder=1)
+            _style(ax, "IPC gain (%)")
+            ax.set_xticks(x)
+            ax.set_xticklabels([_short(b) if b != "GeoMean" else b for b in cats])
+            # ax.set_title(CORE_LABEL.get(c, c) + " core", fontsize=9.5, color=INK, loc="left")
+        axes[-1, 0].legend(fontsize=7.5, frameon=False, ncol=4, loc="upper center",
+                           bbox_to_anchor=(0.5, -0.18), labelcolor=INK2)
+        fig.suptitle("Value prediction % IPC gain over Delay-on-Miss, RVWMO vs TSO (Large core)",
+                    fontsize=10, color=INK)
+        fig.tight_layout()
+        _save(fig, f"fig6_tso_real_{size}.png")
+
+
+def table_tso_real(data, size):
+    gains, cores, benches = tso_real_gains(data, size)
+    if not cores:
+        return None
+    agg, norm, _, _ = tso_real_view(data, size)
+    cols = [_short(b) for b in benches] + ["GeoMean"]
+
+    def m_only(c, vp):
+        """F6's TSO: the M-shadow alone, on the RVWMO core (make tso)."""
+        per = {b: agg[(c, vp, b)]["ipc"] / agg[(c, "dom_tso", b)]["ipc"]
+               for b in benches if agg.get((c, vp, b), {}).get("complete")
+               and agg.get((c, "dom_tso", b), {}).get("complete")}
+        if len(per) != len(benches):
+            return None
+        per["GeoMean"] = _gmean(list(per.values()))
+        return per
+
+    def row(name, vals):
+        g = _gmean(vals) if all(vals) else None
+        return [name] + [f"{v:.3f}" if v else "-" for v in vals] + [f"{g:.3f}" if g else "-"]
+
+    out = []
+    for c in cores:
+        t = c + "_tso"
+        rows = [[f"VP gain: {label}"] + [f"{100 * (gains[(c, label)][b] - 1):+.1f}%"
+                                         for b in benches + ["GeoMean"]]
+                for label, *_ in TSO_REAL_PAIRS]
+        for label, vp in (("oracle VP", "dom_vp100_tso"), ("last-value VP", "dom_lvp_tso")):
+            per = m_only(c, vp)
+            if per:
+                rows.append([f"VP gain: {label}, M-shadow only (F6)"]
+                            + [f"{100 * (per[b] - 1):+.1f}%" for b in benches + ["GeoMean"]])
+        gain_tbl = _md(["Measure"] + cols, rows)
+
+        rows = []
+        for model, core, defs_ in (("RVWMO", c, ("dom", "dom_vp100", "dom_lvp")),
+                                   ("TSO", t, ("dom_tso", "dom_vp100_tso", "dom_lvp_tso"))):
+            for d in defs_:
+                name = DEFENSE_LABEL[d].replace(", TSO", "")
+                rows.append(row(f"{model}: {name}", [norm.get((core, d, b)) for b in benches]))
+        norm_tbl = _md(["IPC / own baseline"] + cols, rows)
+
+        def vs_rvwmo(d):
+            return [agg[(t, d, b)]["ipc"] / agg[(c, "baseline", b)]["ipc"]
+                    if (t, d, b) in agg and (c, "baseline", b) in agg else None
+                    for b in benches]
+        rows = [row("TSO baseline (no defense)", vs_rvwmo("baseline")),
+                row("TSO: Delay-on-Miss", vs_rvwmo("dom_tso")),
+                row("TSO: DoM + oracle VP", vs_rvwmo("dom_vp100_tso"))]
+        # Where TSO's cost comes from: in-order store writeback fills the SQ.
+        # SQFullEvents is prereq'd on itself, so gem5 omits it when zero.
+        def sq_full_per_ki(r):
+            return 1000.0 * (r["stats"].get("sq_full") or 0) / r["stats"]["insts"]
+        for model, core in (("RVWMO", c), ("TSO", t)):
+            vals = [region_rate(data, size, core, "baseline", b, sq_full_per_ki)
+                    for b in benches]
+            rows.append([f"{model} baseline: SQ-full rename stalls / kI"]
+                        + [f"{v:.1f}" if v is not None else "-" for v in vals] + ["-"])
+        abs_tbl = _md(["vs. RVWMO baseline IPC"] + cols, rows)
+
+        out.append(f"### {CORE_LABEL.get(c, c)} core\n\n"
+                   f"VP gain = IPC with value prediction / IPC of DoM, same memory model.\n\n"
+                   + gain_tbl + "\n\nIPC normalized to the same memory model's baseline:\n\n"
+                   + norm_tbl + "\n\nIPC normalized to the RVWMO baseline "
+                   "(what TSO itself costs):\n\n" + abs_tbl)
+    return "\n\n".join(out)
+
+
+def write_tso_real_tables(data):
+    parts = ["# F6b: RVWMO vs a real x86-TSO core (generated by scripts/plot_results.py)",
+             "RVWMO = the main grid (needsTSO=False, no M-shadow). TSO = <core>_tso: "
+             "gem5 needsTSO=True (in-order store writeback, younger loads squashed on "
+             "an invalidation) plus DoM's M-shadow (`make tso-real`)."]
+    for size in _sizes(data):
+        t = table_tso_real(data, size)
+        if t:
+            parts.append(f"## {size} inputs\n\n" + t)
+    if len(parts) == 2:
+        return
+    out = os.path.join(RESULTS, "tables_tso_real.md")
+    with open(out, "w") as f:
+        f.write("\n\n".join(parts) + "\n")
+    print(f"wrote {out}")
 
 
 # ---- Warmup sensitivity (table only) ------------------------------------------
@@ -1140,6 +1307,11 @@ if __name__ == "__main__":
     if not os.path.exists(os.path.join(RESULTS, "results.json")):
         sys.exit("results/results.json not found; run scripts/run_experiment.py")
     d = load()
+    if sys.argv[1:] == ["--only", "tso-real"]:
+        # Writes only fig6_tso_real_<size>.png and tables_tso_real.md.
+        plot_tso_real(d)
+        write_tso_real_tables(d)
+        sys.exit()
     summary(d)
     plot(d)
     plot_byte0_histogram(d)
@@ -1151,5 +1323,7 @@ if __name__ == "__main__":
     plot_l1d(d)
     plot_window_sweep(d)
     plot_tso(d)
+    plot_tso_real(d)
     plot_rob_sweep(d)
     write_tables(d)
+    write_tso_real_tables(d)
